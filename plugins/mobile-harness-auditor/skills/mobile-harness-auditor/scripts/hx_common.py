@@ -234,8 +234,21 @@ def read_jsonl(path: Path, skipped: dict | None = None) -> Iterator[dict]:
 
 
 def load_sessions(path: Path) -> list[dict]:
-    """Normalized sessions, as written by collect_history.py."""
-    return [s for s in read_jsonl(path) if isinstance(s.get("session_id"), str) and isinstance(s.get("turns"), list) and all(isinstance(t, dict) and t.get("role") for t in s["turns"])]
+    """Normalized sessions, as written by collect_history.py. Parts of a damaged or edited file are left out."""
+    out = []
+    for s in read_jsonl(path):
+        if not (isinstance(s.get("session_id"), str) and isinstance(s.get("turns"), list) and all(isinstance(t, dict) and t.get("role") for t in s["turns"])):
+            continue
+        s["usage"] = as_dict(s.get("usage"))
+        for t in s["turns"]:
+            t["usage"] = as_dict(t.get("usage"))
+            t["text"], t["reasoning"] = (v if isinstance(v, str) else "" for v in (t.get("text"), t.get("reasoning")))
+            for key in ("tool_calls", "tool_results"):
+                if key in t:
+                    t[key] = [{**x, "stats": as_dict(x.get("stats"))} if key == "tool_results" else x for x in as_list(t[key])
+                              if isinstance(x, dict) and isinstance(x.get("id" if key == "tool_calls" else "tool_use_id"), (str, type(None)))]
+        out.append(s)
+    return out
 
 
 def _refuse(path, why: str):

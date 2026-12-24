@@ -144,13 +144,14 @@ def validate(value, schema, where="$") -> str | None:
 
 def last_json(text: str):
     """Last top-level JSON object in free text (OpenCode has no structured output flag)."""
-    dec, found, i = json.JSONDecoder(), None, 0
-    while (i := text.find("{", i)) != -1:
+    dec, found, i, work = json.JSONDecoder(), None, 0, 0
+    while work < 1_000_000 and (i := text.find("{", i)) != -1:  # do not search nonsense for ever
         try:
-            found, end = dec.raw_decode(text, i)
-            i = end
-        except (ValueError, RecursionError):
-            i += 1
+            found, i = dec.raw_decode(text, i)
+        except RecursionError:
+            break
+        except ValueError as e:
+            i, work = i + 1, work + 1000 + e.pos - i
     return found
 
 
@@ -243,8 +244,10 @@ def snapshot(root: Path, od: Path) -> dict:
     for name in commits:
         if foreign_git_data(root / name, root):
             raise SystemExit(f"The git data of {root / name} belongs to another folder, so its files are not audited. Clone the repo normally and audit the clone.")
-    if snap.exists():
+    if snap.is_dir():
         shutil.rmtree(snap)
+    elif snap.exists():
+        snap.unlink()
     snap.mkdir()
     left_out: Counter = Counter()
     links = [x for name, commit in sorted(commits.items()) for x in copy_repo(root / name, commit, snap / name, snap, left_out)]
@@ -643,11 +646,21 @@ def audit(r: Runner, state: dict, save) -> None:
     state["stopped"] = (r.stop_reason() or ("pilot limit" if pilot else "some sessions gave no valid answer")) if unfinished else None
 
 
+def open_findings(state: dict) -> list[dict]:
+    return sorted((f for f in state["findings"].values() if f["status"] != "refuted"), key=rank)
+
+
 def report(state: dict, od: Path) -> Path:
-    fs = sorted((f for f in state["findings"].values() if f["status"] != "refuted"), key=rank)
+    path = od / "REPORT.md"
+    write_text(path, report_text(state, list(read_jsonl(od / "sessions.jsonl"))))
+    save_json(od / "findings.json", open_findings(state))
+    return path
+
+
+def report_text(state: dict, log: list[dict]) -> str:
+    fs = open_findings(state)
     units = state["units"]
     count = Counter(u["status"] for u in units)
-    log = list(read_jsonl(od / "sessions.jsonl"))
     unsure = [u for u in units if u.get("unresolved_items")]
     text = ["# Deep harness audit", "", f"> {DATA_NOTE}", "", f"Commits: {', '.join(f'{md(k)}@{v[:10]}' for k, v in state['commits'].items())}"]
     if state["folder"]:
@@ -675,17 +688,21 @@ def report(state: dict, od: Path) -> Path:
         text += ["## Unresolved checks", ""] + [f"- {md(u['id'])}: {CHECKLISTS[u['kind']][i - 1]}" for u in unsure for i in u["unresolved_items"]] + [""]
     if state["rejected"]:
         text += ["## Removed by the evidence check", ""] + [f"- In {md(x['unit'])}: {md(x['title'])} ({md(x['reason'])})" for x in state["rejected"]]
-    path = od / "REPORT.md"
-    write_text(path, "\n".join(text) + "\n")
-    save_json(od / "findings.json", fs)
-    return path
+    return "\n".join(text) + "\n"
 
 
 def load_state(path: Path) -> dict | None:
     """State of an earlier run of this version, or None."""
     s = read_json(path, {})
     shape = {"commits": dict, "folder": str, "left_out": dict, "units": list, "findings": dict, "signals": list, "rejected": list, "inputs": str}
-    return s if s.get("tool_version") == VERSION and all(isinstance(s.get(k), t) for k, t in shape.items()) else None
+    if s.get("tool_version") != VERSION or not all(isinstance(s.get(k), t) for k, t in shape.items()):
+        return None
+    try:  # everything the report reads must be there
+        report_text(s, [])
+        ok = all(u["status"] in ("pending", "done", "blocked") and isinstance(u["attempts"], int) and u["files"] for u in s["units"])
+        return s if ok else None
+    except (KeyError, TypeError, AttributeError, IndexError, ValueError):
+        return None
 
 
 def prepare(root: Path, od: Path, old: dict | None) -> tuple[dict, list[str]]:

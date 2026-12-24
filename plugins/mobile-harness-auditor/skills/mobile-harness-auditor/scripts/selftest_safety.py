@@ -465,6 +465,35 @@ def f_opencode_and_configs(b: Box):
     b.check("broken database is a warning", b.weekly().returncode == 0)
     b.write({"deep/state.json": "[]"}, b.repo / ".harness-audit")
     b.check("broken deep state starts over", b.deep("run").returncode == 0)
+    state = json.loads((b.dd / "state.json").read_text())
+    for key, bad in (("units", [5]), ("units", [{"id": "x"}]), ("findings", {"x": 5}), ("signals", [5]), ("rejected", [[]]), ("commits", {"x": 5})):
+        b.write({"deep/state.json": {**state, key: bad}}, b.repo / ".harness-audit")
+        runs = [b.deep(c) for c in ("status", "report", "run")]
+        b.check(f"deep state with odd {key} is not used", not any("Traceback" in r.stderr for r in runs) and runs[-1].returncode == 0, [r.stderr[-200:] for r in runs])
+    shutil.rmtree(b.dd / "snapshot")
+    (b.dd / "snapshot").write_text("x")
+    b.check("a file in place of the snapshot is replaced", b.deep("run").returncode == 0)
+
+
+def f_edited_sessions(b: Box):
+    b.commit({"AGENTS.md": RULES})
+    row = {"session_id": "a", "started": 5, "turns": [{"role": "assistant", "tool_calls": [5, {"id": [], "input": 5}], "usage": 5, "text": 5}, {"role": "tool", "tool_results": [5, {"tool_use_id": "x", "stats": 7}]}]}
+    b.write({"sessions.jsonl": json.dumps(row) + "\n"}, b.repo / ".harness-audit")
+    for name in ("reasoning_audit", "output_audit", "estimate_gain"):
+        r = b.tool(name, "--repo", b.repo)
+        b.check(f"{name} survives a damaged sessions file", r.returncode == 0, r.stderr[-300:])
+    r = b.tool("metrics", "summary", "--repo", b.repo)
+    b.check("metrics survives a damaged sessions file", "Traceback" not in r.stderr, r.stderr[-300:])
+    b.check("deep audit survives a damaged sessions file", b.deep("run").returncode == 0)
+
+
+def f_engine_output(b: Box):
+    from deep_audit import last_json
+    t = time.time()
+    for text in ("{" * 300_000, '{"a":' * 60_000, "{ " * 200_000):
+        last_json(text)
+    b.check(f"odd engine output is read quickly ({time.time() - t:.1f}s)", time.time() - t < 10)
+    b.check("the last JSON object is found", last_json('x {no} {"a": {"b": 1}} {"c": 2} y') == {"c": 2})
 
 
 def f_long_lines(b: Box):
