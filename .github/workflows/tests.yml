@@ -15,13 +15,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
-          python-version: ${{ matrix.python }}
+          enable-cache: false
       - name: Run self-tests (no model calls)
         working-directory: plugins/mobile-harness-auditor/skills/mobile-harness-auditor/scripts
         run: |
           for t in selftest*.py; do
             echo "== $t"
-            python "$t"
+            uv run --no-project --python ${{ matrix.python }} python "$t"
           done
