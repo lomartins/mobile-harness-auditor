@@ -26,7 +26,7 @@
 </p>
 
 > [!IMPORTANT]
-> **Do not use version 0.1.0.** On a malicious repository it could write or delete files outside the project and run commands from that repository's git configuration. Its reports could hold secrets or sessions of another project, and some of its numbers and "safe" fixes were wrong. Update, then delete old `.harness-audit/` folders and collect history again. See the [changelog](CHANGELOG.md).
+> **Do not use version 0.1.0.** On a malicious repository it could write or delete files outside the project and run commands from that repository's git configuration. Its reports could hold secrets or sessions of another project, and some of its numbers and "safe" fixes were wrong. Update. Then save the files you wrote yourself (`config.json`, `labels.csv`, `pricing.json`, `changes.jsonl`, `suppressions.json`) from old `.harness-audit/` folders, delete those folders, and collect history again. See the [changelog](CHANGELOG.md).
 
 ---
 
@@ -114,14 +114,14 @@ flowchart LR
     D --> E[Agent confirms<br>each finding]
     E --> F[Ranked report<br>with fixes]
     F --> G[You approve<br>changes]
-    G --> H[Measure<br>before and after]
-    H -.-> D
+    G -.-> D
 ```
 
 1. **Scripts look for candidates.** They run on your machine and call no model.
 2. **Your agent checks them.** It opens the cited file or session and drops false alarms.
 3. **You decide.** Nothing is edited without your request. Your agent checks every edit first, and proposes changes that affect behavior one at a time.
-4. **You measure.** Tag a change, keep working, then compare cost, loops and success before and after.
+
+The weekly report also shows cost, loops and success of two periods side by side, each with the number of sessions behind it. These numbers do not prove that a change helped.
 
 Run it weekly to catch rules that go out of date.
 
@@ -132,7 +132,7 @@ Run it weekly to catch rules that go out of date.
 | "Run the weekly harness audit" | Ranked findings and a cleanup plan |
 | "Why does the agent keep looping on builds?" | The sessions, commands and rules behind the loop |
 | "Run a deep audit of this project" | A long, resumable audit with a cost estimate first |
-| "Did last week's change help?" | A before and after comparison, with a warning when there is too little data |
+| "Show this week beside last week" | The values of both weeks and how complete their data is, without a verdict |
 
 ## Deep audit
 
@@ -143,7 +143,7 @@ For large projects, an orchestrator can work for hours without relying on one ve
 - It **checks every quote** against the code and discards findings whose evidence does not exist.
 - A second model **tries to refute** the critical and high findings.
 - It reserves money before each session starts and **stops at your time and cost limits**. One session can still overspend its share if the engine does not keep to it: Claude Code has a limit for that, OpenCode does not.
-- It includes recorded command output only when you name a weekly report, and only from sessions of this project.
+- It includes recorded command output only when you name a weekly report in the plan (`--samples`), and only from sessions that worked in this project alone. A new plan without it sends none.
 - It **resumes** where it left off. After a new commit it starts again, because any result may depend on a changed file.
 
 Start with a three-unit pilot to see the real cost on your project. The skill asks for your approval before a full run.
@@ -154,7 +154,7 @@ Start with a three-unit pilot to see the real cost on your project. The skill as
 - Only sessions started inside the audited folder are kept. To find them, the scripts read the whole local history. Common key formats and passwords are redacted, but no filter recognizes every secret.
 - The optional `npx skills` installer is a separate tool with its own anonymous telemetry. Set `DISABLE_TELEMETRY=1` to turn it off.
 - When your agent reviews the findings, it reads them through the model provider you already use. A deep audit sends project files and samples of recorded command output to that provider too.
-- Reports can contain excerpts from your sessions. They go to `.harness-audit/`. The scripts ask git whether that folder is really ignored, and refuse to write if it is not. Treat it as confidential.
+- Reports can contain excerpts from your sessions. They go to `.harness-audit/`. The scripts ask git whether that folder is really ignored, and refuse to write if it is not. Treat it as confidential. Your own files there, such as `labels.csv`, are read but never copied, changed or deleted; only `metrics.py tag` adds a line to `changes.jsonl`.
 - To report a problem with the skill, use its feedback export. It contains only check ids, counts, numeric profiles of unnamed commands, model families, fixed codes, and your OS and Python version.
 
 ## Status
@@ -163,9 +163,10 @@ This is an early release. What to expect:
 
 - The self-tests use synthetic projects and make no model calls.
 - The deep audit has completed a small live run with Claude. That run used version 0.1.0; the orchestrator changed in 0.1.1 and has only been tested with a simulated engine. The OpenCode engine has not been tested live, and OpenCode can load and run plugins of the audited project, so it needs an explicit flag: use it only on projects you trust.
+- **Planned for 0.2:** a before/after comparison that says whether a change helped, after it has been validated with real data. This version makes no such claim.
 - Costs, tokens and loop rates are shown as unavailable when part of the data is missing, so incomplete history gives fewer numbers.
 - Text checks, such as contradictions, duplicates and vague wording, produce false positives. That is why an agent reviews them before you see the result.
-- Savings estimates help you choose what to fix first. They are not promises.
+- The estimates in `gain-estimate.md` are rough priors for choosing what to fix first. They are not results.
 
 ## Contributing
 

@@ -17,19 +17,19 @@ Run commands from the folder where agents are normally launched. `S` is this ski
 |---|---|
 | Audit, "why are agents worse", weekly cleanup | Weekly audit |
 | Map the whole project, find the worst problems, run for hours | Deep audit |
-| "Did the change help?" | Measure |
+| Numbers for two periods, "did the change help?" | Two periods side by side. Say that this version cannot prove an effect |
 | Share feedback about this skill | Feedback |
 
 ## Weekly audit
 
 1. If the project has its own CLI, put its name in `.harness-audit/config.json`, for example `{"cli_names": ["mytool"]}`. Output is then grouped by subcommand.
-2. Run `python3 S/weekly_cleanup.py --repo .`. It compares the last 7 days with the 7 before, and writes `report.md` and `cleanup-plan.json` to `.harness-audit/reports/<week>/`.
+2. Run `python3 S/weekly_cleanup.py --repo .`. It shows the last 7 days beside the 7 before, and writes `report.md` and `cleanup-plan.json` to `.harness-audit/reports/<week>/`.
 3. Check each high and medium finding by opening the file or session it cites. Drop the false ones. Missing-path (U09), duplicate (U11, U12), contradiction (U13), ambiguity (A*) and unused-rule (R09) findings are heuristics and are often wrong.
 4. Report to the user, most severe first: problem, evidence, fix. Say which findings you confirmed and which you did not, and mention suppressed high findings and sessions left out.
 5. Apply fixes only if the user asked for cleanup:
    - Before every proposed edit, whatever its severity or label, open the file and confirm that the edit is right and loses no rule.
    - `safe_fixes`: apply on a new branch, in one commit.
-   - `needs_eval` and `review_only`: propose one at a time. Measure those that change agent behavior.
+   - `needs_eval` and `review_only`: propose one at a time.
    - Changes of endpoint, model or credentials need the user's approval for that specific change.
    - Leave security, permission and compliance rules alone unless the user approves that specific change.
 6. For a finding that is intentional, add an entry with a reason and an `until` date to `.harness-audit/suppressions.json`.
@@ -43,7 +43,7 @@ To schedule it, use the team's scheduler (cron, launchd or CI) for step 2 and ha
 An orchestrator opens many short read-only sessions, checks every quote against a copy of the committed files, and has a second model try to refute the severe findings. The copy goes to the model provider: files that usually hold secrets are left out and known key formats are redacted, but not every secret can be recognized. From a subfolder, only that folder is audited.
 
 1. Run the weekly audit first, so real command output can be included.
-2. `python3 S/deep_audit.py plan --repo . --samples .harness-audit/reports/<week>` lists the units, and the sessions whose command output will be sent, without calling a model. Later runs use exactly those samples. Leave out `--samples` to send none. If there are no units, stop: there is nothing to audit and no cost to estimate from.
+2. `python3 S/deep_audit.py plan --repo . --samples .harness-audit/reports/<week>` lists the units, and in `command_samples_from_sessions` the sessions whose command output will be sent, without calling a model. Each plan chooses anew: without `--samples` it sends none. `run` without that option uses exactly what the last plan or run showed. Sessions that also worked outside the audited folder are left out and counted. Use `status`, not `plan`, to look at an audit in progress: a plan with other samples starts it again. If there are no units, stop: there is nothing to audit and no cost to estimate from.
 3. Pilot with `python3 S/deep_audit.py run --repo . --max-units 3`. Read the report and the cost in `deep/sessions.jsonl`, and estimate the full run from them.
 4. Tell the user the estimate and get approval for `--max-usd` (total for the output folder, earlier runs included) and `--max-hours`. Running sessions are stopped at the time limit. Keeping one session within its share of the money is up to the engine.
 5. Run it in the background: `nohup python3 S/deep_audit.py run --repo . --max-hours 6 --max-usd 40 > .harness-audit/deep.log 2>&1 &`. On macOS put `caffeinate -i` before `python3`.
@@ -52,15 +52,17 @@ An orchestrator opens many short read-only sessions, checks every quote against 
 
 Claude defaults to Sonnet 5.6 for units and Opus 5.6 for verification. For other models, copy `assets/opencode-auditor.md` to `~/.config/opencode/agents/harness-auditor.md` and pass `--engine opencode --model provider/model --allow-project-opencode-config`. OpenCode can load and run plugins, config and instructions of the audited project, so use it only when the user trusts that project and agrees. Pilot it first: this path has not been tested against a live install, and OpenCode has no budget limit per session.
 
-## Measure
+## Two periods side by side
 
-1. Before a change: `python3 S/metrics.py tag --repo . --id <name> --description "<change>"`.
-2. Work until there are at least 20 sessions on each side with a similar model mix, and record outcomes in `.harness-audit/labels.csv` (`session_id,success,cost_usd`; success is 1 or 0, and the optional cost covers the whole task).
-3. `python3 S/collect_history.py --repo . --days <N>`, with N covering both periods. Claude Code may delete old history, so keep that in mind for long comparisons.
+This version shows numbers, not effects. Two periods hold different tasks, so do not tell the user that a change helped, saved money or made things worse. A tested before/after comparison is planned for 0.2.
+
+1. Mark a date: `python3 S/metrics.py tag --repo . --id <name> --description "<change>"`.
+2. Record outcomes in `.harness-audit/labels.csv` (`session_id,success,cost_usd`; success is 1 or 0, and the optional cost covers the whole task), for all sessions of both periods.
+3. `python3 S/collect_history.py --repo . --days <N>`, with N covering both periods. Claude Code may delete old history.
 4. `python3 S/reasoning_audit.py --repo .` scores loops in the collected sessions. Repeat it after every collection: scores of other data are not used, and loop rates are then unavailable.
-5. `python3 S/metrics.py compare --repo . --change <name>`. Read the warnings and the coverage first: a change is shown only when every value it needs is known. "Unavailable" does not mean zero.
+5. `python3 S/metrics.py compare --repo . --change <name>`. Each value stands beside its coverage: how many sessions have complete data, a score or a label. "Unavailable" does not mean zero.
 
-Judge by cost per successful task. Without labels, a harness that fails sooner looks cheaper. Do not compare numbers from different versions of this skill; collect the history again. `gain-estimate.md` is for choosing what to fix first and is not a result. For prices, copy `assets/pricing.example.json` to `.harness-audit/pricing.json` and enter the real ones.
+Report values together with their coverage and the warnings. Do not mix numbers from different versions of this skill; collect the history again. `gain-estimate.md` holds rough priors for choosing what to fix first, not results. For prices, copy `assets/pricing.example.json` to `.harness-audit/pricing.json` and enter the real ones. Your own files stay where they are: the scripts read them and never copy, change or delete them. Only `tag` adds a line to `changes.jsonl`.
 
 ## Feedback
 

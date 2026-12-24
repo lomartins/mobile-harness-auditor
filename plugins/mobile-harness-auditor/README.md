@@ -3,7 +3,7 @@
 Finds out why coding agents struggle in an Android, Kotlin Multiplatform or iOS project, and what to fix first. It reads agent rules, skills, model settings, build files and local session history, then reports problems ranked by severity, each with evidence and a fix.
 
 > [!IMPORTANT]
-> **Do not use version 0.1.0.** On a malicious repository it could write or delete files outside the project and run commands from that repository's git configuration. Its reports could hold secrets or sessions of another project, and some of its numbers and "safe" fixes were wrong. Update, then delete old `.harness-audit/` folders and collect history again. See the [changelog](https://github.com/lomartins/mobile-harness-auditor/blob/main/CHANGELOG.md).
+> **Do not use version 0.1.0.** On a malicious repository it could write or delete files outside the project and run commands from that repository's git configuration. Its reports could hold secrets or sessions of another project, and some of its numbers and "safe" fixes were wrong. Update. Then save the files you wrote yourself (`config.json`, `labels.csv`, `pricing.json`, `changes.jsonl`, `suppressions.json`) from old `.harness-audit/` folders, delete those folders, and collect history again. See the [changelog](https://github.com/lomartins/mobile-harness-auditor/blob/main/CHANGELOG.md).
 
 ## Install
 
