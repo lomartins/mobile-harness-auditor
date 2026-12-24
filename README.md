@@ -25,13 +25,8 @@
   <a href="#privacy">Privacy</a>
 </p>
 
-> [!WARNING]
-> **Do not use version 0.1.0 on repositories you do not trust, or on projects with sensitive data.** A review found that:
-> - a malicious repository can make it write or delete files outside the project, or run commands set in that repository's git configuration;
-> - reports can contain secrets, or sessions from another project whose folder name starts the same way;
-> - cost comparisons can be wrong, and some fixes labeled safe are not.
->
-> If you already ran it, do not share the `.harness-audit/` folder, and review every suggested fix before applying it. Version 0.1.1 will fix these problems.
+> [!IMPORTANT]
+> **Do not use version 0.1.0.** On a malicious repository it could write or delete files outside the project and run commands from that repository's git configuration. Its reports could hold secrets or sessions of another project, and some of its numbers and "safe" fixes were wrong. Update, then delete old `.harness-audit/` folders and collect history again. See the [changelog](CHANGELOG.md).
 
 ---
 
@@ -125,7 +120,7 @@ flowchart LR
 
 1. **Scripts look for candidates.** They run on your machine and call no model.
 2. **Your agent checks them.** It opens the cited file or session and drops false alarms.
-3. **You decide.** Safe fixes, such as a dead path, go on a branch. Changes that affect agent behavior are proposed one at a time.
+3. **You decide.** Nothing is edited without your request. Your agent checks every edit first, and proposes changes that affect behavior one at a time.
 4. **You measure.** Tag a change, keep working, then compare cost, loops and success before and after.
 
 Run it weekly to catch rules that go out of date.
@@ -144,27 +139,29 @@ Run it weekly to catch rules that go out of date.
 For large projects, an orchestrator can work for hours without relying on one very long session:
 
 - It splits the project into small units and gives each one a **fresh, read-only session**.
-- It works on **disposable copies** of your repos at their current commit.
+- It works on a **disposable copy** of the committed files, without git data, links that leave the repo, or files that usually hold secrets.
 - It **checks every quote** against the code and discards findings whose evidence does not exist.
 - A second model **tries to refute** the critical and high findings.
-- It stops at your **time and cost limits**, and resumes where it left off.
+- It reserves money before each session starts and **stops at your time and cost limits**. One session can still overspend its share if the engine does not keep to it: Claude Code has a limit for that, OpenCode does not.
+- It **resumes** where it left off. After a new commit it starts again, because any result may depend on a changed file.
 
 Start with a three-unit pilot to see the real cost on your project. The skill asks for your approval before a full run.
 
 ## Privacy
 
-- The weekly checks run locally, and the scripts send nothing over the network.
+- The weekly checks run locally, and the scripts send nothing over the network. They do not run programs named in the audited repo's git configuration, and do not read or write through links that leave it.
+- Only sessions started inside the audited folder are read. Common key formats and passwords are redacted, but no filter recognizes every secret.
 - The optional `npx skills` installer is a separate tool with its own anonymous telemetry. Set `DISABLE_TELEMETRY=1` to turn it off.
-- When your agent reviews the findings, it reads them through the model provider you already use. A deep audit sends project files to that provider too.
-- Reports can contain excerpts from your sessions. They go to `.harness-audit/`, which git ignores automatically.
-- To report a problem with the skill, use its feedback export. It contains only check ids, counts and fixed codes.
+- When your agent reviews the findings, it reads them through the model provider you already use. A deep audit sends project files and samples of recorded command output to that provider too.
+- Reports can contain excerpts from your sessions. They go to `.harness-audit/`, which git ignores automatically. Treat that folder as confidential.
+- To report a problem with the skill, use its feedback export. It contains only check ids, counts, numeric profiles, fixed codes, and your OS and Python version.
 
 ## Status
 
 This is an early release. What to expect:
 
 - The self-tests use synthetic projects and make no model calls.
-- The deep audit has completed a small live run with Claude. The OpenCode engine for deep audits has not been tested live yet, so pilot it first.
+- The deep audit has completed a small live run with Claude. That run used version 0.1.0; the orchestrator changed in 0.1.1 and has only been tested with a simulated engine. The OpenCode engine has not been tested live, and OpenCode can load and run plugins of the audited project, so it needs an explicit flag: use it only on projects you trust.
 - Text checks, such as contradictions and vague wording, produce false positives. That is why an agent reviews them before you see the result.
 - Savings estimates help you choose what to fix first. They are not promises.
 

@@ -2,6 +2,8 @@
 
 Severity is the default; the report shows the actual one. "Heuristic" means expect false positives and read the source first.
 
+`safe-fix` is used only for an edit that cannot change what an agent, a model or an endpoint does. In this version that is B14. Everything else needs review, also when its severity is low.
+
 ## Instructions (static_audit.py)
 
 | ID | Finds | Notes |
@@ -12,12 +14,12 @@ Severity is the default; the report shows the actual one. "Heuristic" means expe
 | U04 | "Think step by step" | Use the effort setting |
 | U05 | Mandatory delegation | Say when delegation pays off |
 | U06 | Review after every step | Use one final check |
-| U07 | Dates, tickets, sprint notes | They change the cached prefix |
+| U07 | Dates, tickets, sprint notes | Text that changes often breaks the cached prefix. A fixed date that explains a rule is fine |
 | U08 | No instruction file | |
-| U09 | Missing path | Heuristic: may refer to a file created later |
+| U09 | Missing path | Heuristic: may be created later, or be a bare file name or a git branch. Git-ignored paths are not reported |
 | U10 | Missing script, target or module | |
-| U11 | AGENTS.md and CLAUDE.md are separate copies | Import or symlink one |
-| U12 | Duplicate rule across files | |
+| U11 | AGENTS.md and CLAUDE.md repeat the same rules | A linked or importing CLAUDE.md, or one with its own rules, is not reported. Keep the Claude-only rules when you import |
+| U12 | Duplicate rule across files | Read both files: each may load for a different agent. Opposite, conditional or differently numbered rules are not duplicates |
 | U13 | Possible contradiction | Heuristic: word overlap plus opposite polarity |
 | U14 | Many fixed subagent roles | |
 | U15 | Many MCP servers | |
@@ -28,7 +30,7 @@ Severity is the default; the report shows the actual one. "Heuristic" means expe
 | U20 | No build or test command | |
 | U21 | Modules without local instructions | Add only to modules agents edit often |
 | A01 | Vague wording | Heuristic |
-| A02 | Depends on people or private sources | Heuristic |
+| A02 | Depends on people or private sources | Heuristic. "Ask the user before..." is an approval gate and is not reported |
 | A03 | Prohibition without alternative or reason | Heuristic |
 | A04 | No completion criteria anywhere | |
 | S01 | Secret in a committed config | Rotate the key |
@@ -51,7 +53,7 @@ Severity is the default; the report shows the actual one. "Heuristic" means expe
 | M01 | Retired model id | |
 | M02 | Sampling parameter ignored or rejected | |
 | M03 | Parameter the model does not accept | |
-| D05 | DeepSeek base URL without /anthropic | |
+| D05 | DeepSeek base URL without /anthropic | Only for DeepSeek's own host. An endpoint change needs approval |
 | G02 | GLM preserved thinking off | |
 | G04 | Low timeout for GLM | |
 | K05 | Kimi through OpenRouter | |
@@ -60,8 +62,8 @@ Severity is the default; the report shows the actual one. "Heuristic" means expe
 
 | ID | Finds | Notes |
 |---|---|---|
-| R01 | Same tool call repeated without progress | Counts repeats with no edit in between, or with the same failure after an edit. Polling is a valid reason |
-| R02 | Failing command retried without progress | Same counting as R01. Edits made through shell commands or subagents are not seen, so check for them |
+| R01 | Same tool call repeated without progress | Counts repeats with no edit in between, or with the same failure after an edit. Polling is a valid reason. Two errors that take turns, and errors with random text, can hide a loop |
+| R02 | Failing command retried without progress | Same counting as R01, and a passing run starts a new count. Edits made through shell commands or subagents are not seen, so check for them |
 | R03 | Edit undone by a later edit | |
 | R04 | Same file read many times | |
 | R05 | Reasoning repeats | |
@@ -102,7 +104,7 @@ Severity is the default; the report shows the actual one. "Heuristic" means expe
 |---|---|---|
 | W01 | Nested repo hidden from search | |
 | W02 | Nested repo not ignored or declared | |
-| W03 | Broken submodule entry | |
+| W03 | Broken submodule entry | Read from the index, so it also works in a fresh clone |
 | W04 | Nested repo without instructions | |
 | W05 | Repo rules skipped by Claude Code | |
 | W06 | Repos not pinned to revisions | A pin kept inside a tool is not detected |
