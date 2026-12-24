@@ -12,10 +12,14 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import reasoning_audit  # noqa: E402
 import weekly_cleanup  # noqa: E402
+from collect_history import _clip_ends  # noqa: E402
+from hx_common import output_stats  # noqa: E402
 
 NOW = dt.datetime.now(dt.timezone.utc)
 
@@ -121,6 +125,23 @@ def opencode_db(db: Path, repo: Path) -> None:
     con.close()
 
 
+def loop_result(errors: list, edit_between: bool) -> tuple[set, int]:
+    """Audit a session that runs one test command per entry of `errors` (None = the run passes)."""
+    footer = "\nFAILURE: Build failed with an exception.\n" + "> Run with --stacktrace option to get the stack trace.\n" * 15
+    turns = []
+    for i, err in enumerate(errors):
+        out = f"{'> Task :shared:x UP-TO-DATE' * 20}\n{err}\n{footer}BUILD FAILED in {i + 3}s" if err else "BUILD SUCCESSFUL"
+        calls = [{"id": f"t{i}", "name": "Bash", "input": json.dumps({"command": "./gradlew :shared:jvmTest"})}]
+        results = [{"tool_use_id": f"t{i}", "is_error": bool(err), "content": _clip_ends(out), "stats": output_stats(out)}]
+        if edit_between:
+            calls.insert(0, {"id": f"e{i}", "name": "Edit", "input": json.dumps({"file_path": "Cart.kt", "old_string": f"v{i}", "new_string": f"v{i + 1}"})})
+            results.insert(0, {"tool_use_id": f"e{i}", "is_error": False, "content": "updated"})
+        turns += [{"role": "assistant", "tool_calls": calls}, {"role": "tool", "tool_results": results}]
+    findings: list = []
+    score = reasoning_audit.audit_session({"session_id": "s", "turns": turns}, [], findings, Counter(), Counter())["loop_score"]
+    return {(f["id"], f["severity"]) for f in findings}, score
+
+
 def main() -> int:
     keep = "--keep" in sys.argv
     tmp = Path(tempfile.mkdtemp(prefix="harness-audit-selftest-"))
@@ -148,7 +169,14 @@ def main() -> int:
     expect_reason = {"R01", "R02", "R04", "R06", "R08", "R10", "R11", "R13"}
     missing_s = expect_static - static_ids
     missing_r = expect_reason - reason_ids
+    loop = {("R01", "medium"), ("R02", "high")}
+    progress = loop_result(["e: Cart.kt:12:5 Unresolved reference: badge", "CartTest > empty FAILED", "CartTest > two FAILED", None], edit_between=True)
+    blind = loop_result(["e: Cart.kt:12:5 Unresolved reference: badge"] * 3, edit_between=False)
+    stuck = loop_result([f"e: Cart.kt:{n}:5 Unresolved reference: badge" for n in (12, 14, 15)], edit_between=True)
     checks = {
+        f"edit-test cycle with new results is not a loop (got: {progress})": progress == (set(), 0),
+        f"retry without a change is a loop (got: {blind})": blind[0] == loop and blind[1] >= 3,
+        f"edits that never change the error are a loop (got: {stuck})": stuck[0] == loop and stuck[1] >= 3,
         "pipeline exit code 0": rc == 0,
         "7 sessions collected (2 Claude + 5 OpenCode)": len(sessions) == 7,
         "Claude usage deduplicated per message id": next(s for s in sessions if s["session_id"] == "sessA")["usage"]["output"] == 6 * 800 + 100,

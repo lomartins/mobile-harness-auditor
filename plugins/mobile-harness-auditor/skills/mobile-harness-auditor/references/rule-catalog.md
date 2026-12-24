@@ -60,8 +60,8 @@ Severity is the default; the report shows the actual one. "Heuristic" means expe
 
 | ID | Finds | Notes |
 |---|---|---|
-| R01 | Same tool call repeated | Polling is a valid reason |
-| R02 | Failing command retried | |
+| R01 | Same tool call repeated without progress | Counts repeats with no edit in between, or with the same failure after an edit. Polling is a valid reason |
+| R02 | Failing command retried without progress | Same counting as R01. Edits made through shell commands or subagents are not seen, so check for them |
 | R03 | Edit undone by a later edit | |
 | R04 | Same file read many times | |
 | R05 | Reasoning repeats | |

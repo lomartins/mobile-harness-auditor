@@ -22,7 +22,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import (all_rules, clip, finding, findings_markdown, jaccard, out_dir, read_jsonl, shingles,  # noqa: E402
+from hx_common import (all_rules, clip, error_key, finding, findings_markdown, jaccard, out_dir, read_jsonl, shingles,  # noqa: E402
                        sort_findings, tokens, write_json)
 
 CONFLICT_RE = re.compile(
@@ -69,6 +69,15 @@ def _cmd_of(inp: dict) -> str | None:
     return None
 
 
+def count_stalled(seen: dict, key: str, edits: int, failure: str | None) -> int:
+    """Length of the current run of `key` calls that could not or did not make progress: no edit since
+    the previous one, or the same failure as before. An edit with a new result starts a new run."""
+    last_edits, last_failure, n = seen.get(key, (edits, None, 0))
+    n = n + 1 if edits == last_edits or (failure is not None and failure == last_failure) else 1
+    seen[key] = (edits, failure, n)
+    return n
+
+
 def best_rule(text: str, rules: list[dict], min_score: float = 0.34):
     t = tokens(text)
     best, score = None, 0.0
@@ -92,6 +101,9 @@ def audit_session(s: dict, rules: list[dict], findings: list, rule_hits: Counter
     turns = s["turns"]
     call_counts: Counter = Counter()
     fail_counts: Counter = Counter()
+    seen_calls: dict = {}
+    seen_fails: dict = {}
+    edits = 0
     reads: Counter = Counter()
     edits_by_file = defaultdict(list)
     results_by_id = {}
@@ -118,13 +130,19 @@ def audit_session(s: dict, rules: list[dict], findings: list, rule_hits: Counter
         for tc in t.get("tool_calls") or []:
             inp = _input(tc)
             sig = f"{tc.get('name')}|{_hash(json.dumps(inp, sort_keys=True, default=str))}"
-            call_counts[sig] += 1
-            if call_counts[sig] >= 3:
-                loop_turns += 1
             res = results_by_id.get(tc.get("id"))
+            failure = None
+            if res and res.get("is_error"):
+                failure = (res.get("stats") or {}).get("error_key") or error_key(res.get("content") or "")
+            stalled = count_stalled(seen_calls, sig, edits, failure)
+            call_counts[sig] = max(call_counts[sig], stalled)
+            if stalled >= 3:
+                loop_turns += 1
             cmd = _cmd_of(inp)
-            if res and res.get("is_error") and cmd:
-                fail_counts[cmd] += 1
+            if failure is not None and cmd:
+                fail_counts[cmd] = max(fail_counts[cmd], count_stalled(seen_fails, cmd, edits, failure))
+            if tc.get("name") in EDIT_TOOLS and res and not res.get("is_error"):
+                edits += 1
             p = _path_of(inp)
             if p and tc.get("name") in READ_TOOLS:
                 reads[p] += 1

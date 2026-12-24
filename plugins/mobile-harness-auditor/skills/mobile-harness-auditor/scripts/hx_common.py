@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -304,6 +305,17 @@ TS_PREFIX_RE = re.compile(r"^\s*(\[?\d{2,4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}|\[?
 ERROR_LINE_RE = re.compile(r"(^e: |error:|ERROR|FAILED|FAILURE:|Exception|What went wrong|BUILD FAILED|\*\* BUILD FAILED \*\*|Test.*failed)", re.I)
 
 
+# Line numbers and durations change between runs of the same failure.
+RUN_DETAIL_RE = re.compile(r":\d+(?::\d+)?\b|\b\d+(?:[.,]\d+)?\s?(?:ms|s|m|min)\b")
+
+
+def error_key(text: str) -> str:
+    """Fingerprint of the error lines (or of everything, without any), equal for repeats of one failure."""
+    lines = [l.strip() for l in ANSI_RE.sub("", text).splitlines()]
+    errors = [l for l in lines if ERROR_LINE_RE.search(l)]
+    return hashlib.sha1(RUN_DETAIL_RE.sub("", "\n".join(errors or lines)).encode("utf-8", "replace")).hexdigest()[:12]
+
+
 def output_stats(text: str) -> dict:
     """Noise profile of one tool output. Ratios are fractions of non-empty lines."""
     text = text or ""
@@ -330,6 +342,7 @@ def output_stats(text: str) -> dict:
         "timestamp_prefix_ratio": round(sum(1 for l in clean if TS_PREFIX_RE.match(l)) / n, 3),
         "duplicate_ratio": round(dup / n, 3),
         "error_lines": len(err_lines),
+        "error_key": error_key(text),  # needs the full text: stored output loses its middle
         "first_error": clip(err_lines[0], 200) if err_lines else "",
         "fail_marker": bool(re.search(r"^(BUILD FAILED|\*\* (BUILD|TEST) FAILED \*\*|status: failed)", "\n".join(clean), re.M)),
         "log_path": bool(re.search(r"[\w./~-]+\.(log|txt|html|xcresult|json)\b", text)),
