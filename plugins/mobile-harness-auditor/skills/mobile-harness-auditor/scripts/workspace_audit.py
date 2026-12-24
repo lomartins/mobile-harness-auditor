@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections import defaultdict
@@ -55,7 +56,7 @@ def submodule_problems(a: Audit, repo: Path) -> list[str]:
     if up is None:
         return []
     modules = repo / up / ".gitmodules"
-    values = git_paths(repo, "config", "-z", "-f", str(modules), "--get-regexp", r"^submodule\..*\.path$") if modules.is_file() and inside(modules, repo / up) else []
+    values = git_paths(repo, "config", "-z", "-f", str(modules), "--get-regexp", r"^submodule\..*\.path$") if os.path.isfile(modules) and inside(modules, repo / up) else []
     declared = {v.split("\n", 1)[-1].rstrip("/") for v in values}
     for entry in git_paths(repo, "ls-files", "-s", "-z"):
         if entry.startswith("160000 "):
@@ -88,10 +89,10 @@ def check_workspace(a: Audit, repos: list[Path], submodules: list[str]):
         elif root_is_repo and name not in submodules:
             a.add("W02", "medium", "Nested repo is neither ignored nor declared", file=name,
                   fix="`git add -A` at the root records it as a broken submodule entry. Exclude it in .git/info/exclude (plus an .ignore negation) or declare it as a submodule.", scope="workspace")
-        has_agents, has_claude = (r / "AGENTS.md").exists(), (r / "CLAUDE.md").exists()
+        has_agents, has_claude = os.path.exists(r / "AGENTS.md"), os.path.exists(r / "CLAUDE.md")
         if not has_agents and not has_claude:
             a.add("W04", "medium", "Nested repo has no agent instructions", file=name, fix="Add a short AGENTS.md: purpose, build and test commands, no-edit paths, who consumes it.", scope="workspace")
-        elif has_agents and not has_claude and (root / "CLAUDE.md").exists():
+        elif has_agents and not has_claude and os.path.exists(root / "CLAUDE.md"):
             a.add("W05", "high", "Repo rules are skipped by Claude Code", file=f"{name}/AGENTS.md",
                   evidence="the root has CLAUDE.md and this repo only has AGENTS.md",
                   fix="By default Claude Code reads AGENTS.md only when no CLAUDE.md applies. Add a CLAUDE.md containing `@AGENTS.md` to this repo.", scope="claude-code", confidence="high")
@@ -103,11 +104,11 @@ def check_workspace(a: Audit, repos: list[Path], submodules: list[str]):
             a.add("W07", "info", "Nested repo has local state to protect", file=name, evidence=", ".join(state),
                   fix="Record commit and dirty state with every build and evidence bundle; `git clean -ffdx` at the root would delete this work.", scope="workspace")
         settings = read_jsonc(r / ".claude" / "settings.json", root)
-        if (settings and (settings.get("hooks") or settings.get("permissions"))) or any((r / n).exists() for n in ("opencode.json", "opencode.jsonc")):
+        if (settings and (settings.get("hooks") or settings.get("permissions"))) or any(os.path.exists(r / n) for n in ("opencode.json", "opencode.jsonc")):
             a.add("W08", "high", "Repo guards do not apply when agents start at the root", file=name,
                   evidence="hooks, permissions or OpenCode config defined inside the nested repo",
                   fix="Shared settings load from the launch folder only. Move guards that must always hold to the root config, or start single-repo work inside the repo.", scope="workspace")
-    if len(repos) >= 2 and not any((root / m).exists() for m in MANIFESTS):
+    if len(repos) >= 2 and not any(os.path.exists(root / m) for m in MANIFESTS):
         a.add("W06", "high", "Nested repos are not pinned to known-compatible revisions", evidence=", ".join(a.rel(r) for r in repos),
               fix="Keep a manifest with one commit per repo and have the build tool check it; otherwise evidence can come from a mix of versions nobody shipped.", scope="workspace")
     skills = defaultdict(list)
@@ -140,22 +141,43 @@ def check_version_skew(a: Audit, repos: list[Path]):
 
 
 # ---------------------------------------------------------------- build setup
+PROPERTY_RE = re.compile(r"[ \t]*([^#!\s=:][^\s=:]*)[ \t]*[=: \t][ \t]*(\S.*?)[ \t]*")
+
+
+def gradle_properties(a: Audit, repo: Path, project_file: str) -> dict[str, list[tuple[str, str, int]]]:
+    """Every definition of a Gradle property as (value, file, line). The last one wins, as in Gradle: the user's own
+    file overrides the project's."""
+    home = Path(os.environ.get("GRADLE_USER_HOME") or Path.home() / ".gradle") / "gradle.properties"
+    shown = f"~/{home.relative_to(Path.home())}" if home.is_relative_to(Path.home()) else str(home)
+    props: dict = {}
+    for text, file in ((a.read(repo / "gradle.properties"), project_file), (read_text(home), shown)):
+        for i, line in enumerate(text.split("\n"), 1):
+            m = PROPERTY_RE.fullmatch(line)
+            if m:
+                props.setdefault(m[1], []).append((m[2], file, i))
+    return props
+
+
 def check_gradle(a: Audit, repo: Path, tracked: list[str]):
-    if not any((repo / n).exists() for n in ("settings.gradle", "settings.gradle.kts")):
+    if not any(os.path.exists(repo / n) for n in ("settings.gradle", "settings.gradle.kts")):
         return
     where = a.rel(repo)
     pf = str(Path(where) / "gradle.properties")
-    text = "\n".join(l for l in (a.read(repo / "gradle.properties") + "\n" + read_text(Path.home() / ".gradle" / "gradle.properties")).splitlines() if not l.strip().startswith("#"))
-    props = {k.strip(): v.strip() for k, _, v in (l.partition("=") for l in text.splitlines()) if v}
+    props = gradle_properties(a, repo, pf)
 
     def on(k):
-        return props.get(k, "").lower() == "true"
+        return props[k][-1][0].lower() == "true" if k in props else False
+
+    def at(k):
+        """File and line of the definition that wins; the project file when there is none."""
+        return dict(zip(("file", "line"), props[k][-1][1:])) if k in props else {"file": pf}
     if not on("org.gradle.configuration-cache"):
-        a.add("B10", "high", "Gradle configuration cache is not enabled", file=pf, fix="Trial `--configuration-cache`, fix reported problems, then set org.gradle.configuration-cache=true.", scope="android/kmp", confidence="high")
+        a.add("B10", "high", "Gradle configuration cache is not enabled", **at("org.gradle.configuration-cache"), fix="Trial `--configuration-cache`, fix reported problems, then set org.gradle.configuration-cache=true.", scope="android/kmp", confidence="high")
     if not on("org.gradle.caching"):
-        a.add("B11", "high", "Gradle build cache is not enabled", file=pf, fix="Set org.gradle.caching=true; consider a remote cache shared with CI.", scope="android/kmp", confidence="high")
-    if props.get("org.gradle.daemon", "").lower() == "false" or on("kotlin.native.disableCompilerDaemon"):
-        a.add("B12", "high", "Gradle or Kotlin/Native daemon disabled", file=pf, fix="Remove the setting for local and agent runs; every command pays a cold start.", scope="android/kmp", confidence="high")
+        a.add("B11", "high", "Gradle build cache is not enabled", **at("org.gradle.caching"), fix="Set org.gradle.caching=true; consider a remote cache shared with CI.", scope="android/kmp", confidence="high")
+    no_daemon = "org.gradle.daemon" if "org.gradle.daemon" in props and props["org.gradle.daemon"][-1][0].lower() == "false" else "kotlin.native.disableCompilerDaemon"
+    if no_daemon == "org.gradle.daemon" or on(no_daemon):
+        a.add("B12", "high", "Gradle or Kotlin/Native daemon disabled", **at(no_daemon), fix="Remove the setting for local and agent runs; every command pays a cold start.", scope="android/kmp", confidence="high")
     if "org.gradle.jvmargs" not in props:
         a.add("B13", "medium", "Gradle heap not configured", file=pf, fix="The default is 512 MB. Set org.gradle.jvmargs and tune until garbage collection stays under 5% of build time.", scope="android/kmp")
     gradle_files = [f for f in tracked if f.endswith((".gradle", ".gradle.kts"))]
@@ -166,9 +188,15 @@ def check_gradle(a: Audit, repo: Path, tracked: list[str]):
     def hits(rx):
         return [(f, t[: m.start()].count("\n") + 1, m.group(0)) for f, t in texts.items() if (m := re.search(rx, t))]
     if kmp and on("org.gradle.configureondemand"):
-        a.add("B14", "medium", "Configure on demand is on in a KMP build", file=pf, fix="Remove it; Kotlin Multiplatform does not support it.", scope="kmp", confidence="high", kind="safe-fix")
-    if any(k.startswith("kotlin.native.cacheKind") for k in props) or hits(r"disableNativeCache"):
-        a.add("B15", "high", "Kotlin/Native compiler cache overridden", file=pf, fix="Remove the override and retest; without the cache every debug framework link is slow.", scope="kmp")
+        found = props["org.gradle.configureondemand"]
+        ours = len(found) == 1 and found[0][1] == pf  # one definition, in the project: removing it has the effect we promise
+        a.add("B14", "medium", "Configure on demand is on in a KMP build", **at("org.gradle.configureondemand"), scope="kmp", confidence="high", kind="safe-fix" if ours else "eval-required",
+              fix="Remove it; Kotlin Multiplatform does not support it." + ("" if ours else " It is set in more than one place, or in the user's own Gradle folder: check every definition, and ask the user before changing a file outside the project."))
+    cache = next((k for k in props if k.startswith("kotlin.native.cacheKind")), None)
+    call = hits(r"disableNativeCache")
+    if cache or call:
+        a.add("B15", "high", "Kotlin/Native compiler cache overridden", **(at(cache) if cache else {"file": str(Path(where) / call[0][0]), "line": call[0][1]}),
+              fix="Remove the override and retest; without the cache every debug framework link is slow.", scope="kmp")
     for rx, fid, sev, title, fix, scope in (
         (r"mavenLocal\(\)", "B16", "high", "mavenLocal() repository in use", "Local artifacts go stale silently. Prefer a composite build (includeBuild) for local work, or restrict it with a content filter.", "android/kmp"),
         (r'["\':][\w.\-]*-SNAPSHOT["\']|:\d+(\.\d+)*\.\+["\']|latest\.release', "B17", "medium", "Changing or dynamic dependency version", "Pin the version; changing versions cause network checks and results that differ between runs.", "android/kmp"),
@@ -179,11 +207,14 @@ def check_gradle(a: Audit, repo: Path, tracked: list[str]):
         if found:
             f, line, ev = found[0]
             a.add(fid, sev, title, file=str(Path(where) / f), line=line, evidence=f"{ev} ({len(found)} files)", fix=fix, scope=scope)
-    if (repo / "buildSrc").is_dir():
+    if os.path.isdir(repo / "buildSrc"):
         a.add("B18", "medium", "Build logic lives in buildSrc", file=str(Path(where) / "buildSrc"), fix="Any change there invalidates the whole build. Move it to an included build (build-logic).", scope="android/kmp")
-    settings = "\n".join(a.read(repo / n) for n in ("settings.gradle", "settings.gradle.kts"))
-    if re.search(r"includeBuild\(?\s*[\"']\.\./", settings) and "substitute(" not in settings:
-        a.add("B20", "low", "Composite build without explicit substitutions", file=str(Path(where) / "settings.gradle"), fix="Declare dependencySubstitution rules; without them Gradle always configures the whole included build.", scope="android/kmp")
+    for n in ("settings.gradle", "settings.gradle.kts"):
+        settings = a.read(repo / n)
+        m = re.search(r"includeBuild\(?\s*[\"']\.\./", settings)
+        if m and "substitute(" not in settings:
+            a.add("B20", "low", "Composite build without explicit substitutions", file=str(Path(where) / n), line=settings[: m.start()].count("\n") + 1,
+                  fix="Declare dependencySubstitution rules; without them Gradle always configures the whole included build.", scope="android/kmp")
 
 
 def piped_xcodebuild(text: str) -> tuple[int, str] | None:
@@ -205,18 +236,18 @@ def piped_xcodebuild(text: str) -> tuple[int, str] | None:
 def check_scripts(a: Audit, repo: Path, tracked: list[str]):
     """Scripts, CI files and docs that agents run or copy from."""
     checks = (
-        ("E01", "high", r"adb(\s+-s\s+\S+)?\s+(shell\s+)?logcat\b(?!.*(\s-d\b|\s-t\b|\s-c\b|\s-m\b|timeout))", "Unbounded logcat command", "Use -d or -t, filter by --pid or --uid and level, and write to a file."),
-        ("E02", "medium", r"dumpsys\s*(?=$|[|>&;`\"'])", "dumpsys without a service name", "Name the service, for example `dumpsys gfxinfo <package>`; the bare command dumps every system service."),
-        ("E03", "high", r"adb(\s+-s\s+\S+)?\s+shell\s+screencap\b[^\n]*>", "Screenshot redirected through adb shell", "Use `adb exec-out screencap -p > file.png`, then check that the file is not empty."),
-        ("E04", "medium", r"\bandroid\s+layout\b.*--diff", "Deprecated Android CLI option", "`layout --diff` no longer does anything. Compare saved layout files instead."),
-        ("B24", "medium", r"gradlew?\s+(?:-\S+\s+)*(build|assemble|allTests)(?=\s|$|`)", "Project-wide Gradle task in a script or doc", "Point agents to the module task; keep the project-wide one for CI."),
+        ("E01", "high", r"adb([ \t]+-s[ \t]+\S+)?[ \t]+(shell[ \t]+)?logcat\b(?!.*(\s-d\b|\s-t\b|\s-c\b|\s-m\b|timeout))", "Unbounded logcat command", "Use -d or -t, filter by --pid or --uid and level, and write to a file."),
+        ("E02", "medium", r"dumpsys[ \t]*(?=$|[|>&;`\"'])", "dumpsys without a service name", "Name the service, for example `dumpsys gfxinfo <package>`; the bare command dumps every system service."),
+        ("E03", "high", r"adb([ \t]+-s[ \t]+\S+)?[ \t]+shell[ \t]+screencap\b[^\n]*>", "Screenshot redirected through adb shell", "Use `adb exec-out screencap -p > file.png`, then check that the file is not empty."),
+        ("E04", "medium", r"\bandroid[ \t]+layout\b.*--diff", "Deprecated Android CLI option", "`layout --diff` no longer does anything. Compare saved layout files instead."),
+        ("B24", "medium", r"gradlew?[ \t]+(?:-\S+[ \t]+)*(build|assemble|allTests)(?=\s|$|`)", "Project-wide Gradle task in a script or doc", "Point agents to the module task; keep the project-wide one for CI."),
     )
     for f in tracked:
         p = Path(f)
         if p.suffix not in SCRIPT_SUFFIXES and p.name not in SCRIPT_NAMES:
             continue
         full = repo / f
-        if full.is_symlink() or not full.is_file() or full.stat().st_size > 500_000:
+        if full.is_symlink() or not os.path.isfile(full) or full.stat().st_size > 500_000:
             continue
         text = a.read(full)
         file = str(Path(a.rel(repo)) / f)

@@ -21,12 +21,13 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hx_common import (SECRET_RE, SKIP_DIRS, all_rules, as_dict, clip, est_tokens, finding, findings_markdown, git, inside,  # noqa: E402
-                       instruction_files, jaccard, load_profiles, model_family, out_dir, read_jsonc, read_repo, short_lines,
+                       instruction_files, jaccard, load_profiles, model_family, out_dir, read_jsonc, read_repo, redact, short_lines,
                        sort_findings, walk_repo, write_json, write_text)
 
 ROOT_MAX_LINES = 300
 ROOT_MAX_TOKENS = 4000
 NESTED_MAX_TOKENS = 2500
+U13_PER_RULE = 3  # a few examples per rule are enough: opposite lists of rules would give one finding per pair
 
 BOOSTER_RE = re.compile(r"\b(MUST|NEVER|ALWAYS|IMPORTANT|CRITICAL|MANDATORY|REQUIRED)\b|!{2,}")
 RITUAL_RE = re.compile(r"(double[- ]check|triple[- ]check|verify your (own )?work|re-?check (everything|your)|"
@@ -69,10 +70,10 @@ class Ctx:
 
     def config(self, p: Path) -> dict | None:
         """Config file of the repo, or one of the user's own files (--include-user)."""
-        return read_jsonc(p) if self.include_user and not str(p).startswith(f"{self.repo}{os.sep}") else read_jsonc(p, self.repo)
+        return read_jsonc(p) if self.include_user and self.repo not in p.parents else read_jsonc(p, self.repo)
 
     def files(self, base: Path, pattern: str) -> list[Path]:
-        return sorted(p for p in base.glob(pattern) if p.is_file() and inside(p, self.repo)) if inside(base, self.repo) and base.is_dir() else []
+        return sorted(p for p in base.glob(pattern) if os.path.isfile(p) and inside(p, self.repo)) if inside(base, self.repo) and os.path.isdir(base) else []
 
     def note_model(self, mid: str | None):
         fam = model_family(mid, self.profiles) if isinstance(mid, str) else None
@@ -138,12 +139,12 @@ def check_dead_refs(c: Ctx, f: Path, text: str):
     rel = c.rel(f)
     # Files inside a nested repo use paths relative to that repo, so resolve against every ancestor.
     bases = [f.parent] + [p for p in f.parent.parents if p == c.repo or c.repo in p.parents]
-    project = next((b for b in bases if (b / ".git").exists()), c.repo)
+    project = next((b for b in bases if os.path.exists(b / ".git")), c.repo)
     pkg_scripts = set()
     pkg = project / "package.json"
-    if pkg.exists():
+    if os.path.exists(pkg):
         pkg_scripts = set(as_dict((read_jsonc(pkg, c.repo) or {}).get("scripts")))
-    make_targets = set(re.findall(r"^([a-zA-Z0-9_\-]+):", c.read(project / "Makefile"), re.M)) if (project / "Makefile").exists() else None
+    make_targets = set(re.findall(r"^([a-zA-Z0-9_\-]+):", c.read(project / "Makefile"), re.M)) if os.path.exists(project / "Makefile") else None
     in_fence = False
     for i, line in enumerate(text.splitlines(), 1):
         if line.strip().startswith("```"):
@@ -155,7 +156,7 @@ def check_dead_refs(c: Ctx, f: Path, text: str):
             if any(seg in SKIP_DIRS for seg in tok.strip("/").split("/")) or tok.lower() in {"and/or", "e/ou", "input/output", "read/write"}:
                 continue  # build outputs and generated dirs legitimately may not exist in a clean checkout
             cands = [b / tok for b in bases]
-            if not any(p.exists() for p in cands) and not any(ch in tok for ch in "*{}<>$") and not _git_ignored(c, bases, tok):
+            if not any(os.path.exists(p) for p in cands) and not any(ch in tok for ch in "*{}<>$") and not _git_ignored(c, bases, tok):
                 c.add("U09", "medium", "Instruction references a path that does not exist", file=rel, line=i, evidence=tok,
                       fix="Update or delete the reference; stale paths send agents searching and are a common source of loops.")
         for m in CMD_RE.finditer(line):
@@ -164,16 +165,18 @@ def check_dead_refs(c: Ctx, f: Path, text: str):
                 c.add("U10", "medium", "Instruction references a missing package script", file=rel, line=i, evidence=m.group(0),
                       fix="Fix the command or add the script; agents copy these lines verbatim.")
             if target and make_targets is not None and target not in make_targets:
-                c.add("U10", "medium", "Instruction references a missing make target", file=rel, line=i, evidence=m.group(0))
+                c.add("U10", "medium", "Instruction references a missing make target", file=rel, line=i, evidence=m.group(0),
+                      fix="Fix the name or add the target; agents copy these lines verbatim.")
             if gmod:
                 mod = gmod.strip(":").replace(":", "/")
-                if not any((b / mod).exists() for b in bases):
-                    c.add("U10", "medium", "Instruction references a Gradle module that does not exist", file=rel, line=i, evidence=m.group(0))
+                if not any(os.path.exists(b / mod) for b in bases):
+                    c.add("U10", "medium", "Instruction references a Gradle module that does not exist", file=rel, line=i, evidence=m.group(0),
+                          fix="Use the current module path from the settings file, or delete the rule.")
 
 
 def _git_ignored(c: Ctx, bases: list[Path], tok: str) -> bool:
     """Ignored files (local keys, generated code) are expected to be absent from a checkout."""
-    return any(git(b, "check-ignore", "--", tok, tok.rstrip("/") + "/") is not None for b in bases if b.is_dir())
+    return any(git(b, "check-ignore", "--", tok, tok.rstrip("/") + "/") is not None for b in bases if os.path.isdir(b))
 
 
 def _looks_like_path(tok: str) -> bool:
@@ -268,16 +271,19 @@ def check_rules(c: Ctx) -> list[dict]:
     for i, r in enumerate(rules):
         if r["polarity"] == 0:
             continue
-        ti = sets[i]
+        ti, hits = sets[i], []
         for s, ts in zip(rules[i + 1 :], sets[i + 1 :]):
             if s["polarity"] == 0 or s["polarity"] == r["polarity"]:
                 continue
             shared = ti & ts
             if len(shared) >= 2 and jaccard(ti, ts) >= 0.4:
-                c.add("U13", "high", "Possible contradiction between rules", file=r["file"], line=r["line"],
-                      evidence=f"\"{clip(r['text'], 110)}\" vs {s['file']}:{s['line']} \"{clip(s['text'], 110)}\"",
-                      fix="Read both; if they conflict, keep one and state the scope of each (which module, which situation). Contradictions show up as hesitation or loops in reasoning.",
-                      confidence="low", data={"a": f"{r['file']}:{r['line']}", "b": f"{s['file']}:{s['line']}", "shared": sorted(shared)})
+                hits.append((s, shared))
+        more = f" ({len(hits) - U13_PER_RULE} more for this rule are not listed)" if len(hits) > U13_PER_RULE else ""
+        for s, shared in hits[:U13_PER_RULE]:
+            c.add("U13", "high", f"Possible contradiction between rules{more}", file=r["file"], line=r["line"],
+                  evidence=f"\"{clip(r['text'], 110)}\" vs {s['file']}:{s['line']} \"{clip(s['text'], 110)}\"",
+                  fix="Read both; if they conflict, keep one and state the scope of each (which module, which situation). Contradictions show up as hesitation or loops in reasoning.",
+                  confidence="low", data={"a": f"{r['file']}:{r['line']}", "b": f"{s['file']}:{s['line']}", "shared": sorted(shared)})
     return rules
 
 
@@ -286,7 +292,7 @@ def claude_settings_files(c: Ctx) -> list[Path]:
     fs = [c.repo / ".claude" / "settings.json", c.repo / ".claude" / "settings.local.json"]
     if c.include_user:
         fs.append(Path.home() / ".claude" / "settings.json")
-    return [f for f in fs if f.exists()]
+    return [f for f in fs if os.path.exists(f)]
 
 
 def _host(url: str) -> str:
@@ -384,7 +390,7 @@ def opencode_configs(c: Ctx) -> list[Path]:
     if c.include_user:
         xdg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "opencode"
         fs += [xdg / "opencode.json", xdg / "opencode.jsonc"]
-    return [f for f in fs if f.exists()]
+    return [f for f in fs if os.path.exists(f)]
 
 
 def check_opencode(c: Ctx):
@@ -394,7 +400,8 @@ def check_opencode(c: Ctx):
         data = c.config(f)
         rel = c.rel(f)
         if data is None:
-            c.add("O01", "high", "OpenCode config does not parse", file=rel, confidence="high")
+            c.add("O01", "high", "OpenCode config does not parse", file=rel, confidence="high",
+                  fix="Correct the JSON. The other OpenCode checks skipped this file, so run the audit again afterwards.")
             continue
         c.note_model(data.get("model"))
         c.note_model(data.get("small_model"))
@@ -443,7 +450,7 @@ def check_opencode(c: Ctx):
                 sub_unpinned.append(name)
             prompt = ag.get("prompt") or ""
             if isinstance(prompt, str) and (RITUAL_RE.search(prompt) or len(BOOSTER_RE.findall(prompt)) > 5):
-                c.add("U02", "low", "Agent prompt uses rituals or booster words", file=rel, evidence=f"agent.{name}")
+                c.add("U02", "low", "Agent prompt uses rituals or booster words", file=rel, evidence=f"agent.{name}", fix="Same as for instruction files.")
         if sub_unpinned:
             c.add("O05", "medium", "OpenCode subagents without a model", file=rel, evidence=", ".join(sub_unpinned),
                   fix="Subagents without `model` inherit the caller's model; pin the cheap tier explicitly.", scope="opencode")
@@ -504,7 +511,7 @@ def check_mobile(c: Ctx):
     big_modules = []
     for p in markers:
         d = p.parent
-        if d != c.repo and not (d / "AGENTS.md").exists() and not (d / "CLAUDE.md").exists():
+        if d != c.repo and not os.path.exists(d / "AGENTS.md") and not os.path.exists(d / "CLAUDE.md"):
             big_modules.append(c.rel(d))
     if len(big_modules) >= 5:
         c.add("U21", "info", "Modules without a nested AGENTS.md", evidence=", ".join(sorted(set(big_modules))[:10]),
@@ -530,14 +537,15 @@ def main(argv=None) -> int:
             c.skipped.append(check.__name__)
             print(f"[warn] {check.__name__} stopped early: unexpected config ({type(e).__name__}: {e})", file=sys.stderr)
     items = sort_findings(c.findings)
-    write_json(od / "static-findings.json", {"repo": str(repo), "families": {k: sorted(v) for k, v in c.models_seen.items()}, "findings": items, "checks_stopped_early": c.skipped})
+    families = {k: sorted(map(redact, v)) for k, v in c.models_seen.items()}
+    write_json(od / "static-findings.json", {"repo": str(repo), "families": families, "findings": items, "checks_stopped_early": c.skipped})
     write_json(od / "rules.json", rules)
     write_text(od / "static-findings.md", findings_markdown("Static harness audit", items))
     counts = defaultdict(int)
     for f in items:
         counts[f["severity"]] += 1
     print(json.dumps({"findings": len(items), "by_severity": counts, "rules": len(rules),
-                      "families": {k: sorted(v) for k, v in c.models_seen.items()}, "out": str(od)}, indent=2))
+                      "families": families, "out": str(od)}, indent=2))
     return 0
 
 
