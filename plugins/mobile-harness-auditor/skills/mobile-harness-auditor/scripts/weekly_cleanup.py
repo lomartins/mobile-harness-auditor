@@ -8,13 +8,16 @@ Usage:
 Writes <out>/reports/<ISO-week>/ with: report.md, cleanup-plan.json and the raw outputs of every step.
 Keeps <out>/state.json with finding history so persistent and new findings can be told apart.
 The report lists every high finding, and says how many others it leaves out.
+Only one run at a time can use an output folder; <out>/LOCK marks it.
 Suppress a finding for N weeks with <out>/suppressions.json:
   [{"id": "U13", "file": "AGENTS.md", "line": 40, "until": "2027-02-01", "reason": "scoped on purpose"}]
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
+import io
 import json
 import sys
 from pathlib import Path
@@ -27,8 +30,8 @@ import output_audit  # noqa: E402
 import reasoning_audit  # noqa: E402
 import static_audit  # noqa: E402
 import workspace_audit  # noqa: E402
-from hx_common import (DATA_NOTE, SEV_ORDER, VERSION, as_dict, iso_week, load_profiles, md as inert, out_dir, read_json, read_text,  # noqa: E402
-                       sort_findings, where, write_json, write_text)
+from hx_common import (DATA_NOTE, SEV_ORDER, VERSION, as_dict, iso_week, known, load_profiles, md as inert, only_one, out_dir, read_json,  # noqa: E402
+                       redact, sort_findings, where, write_json, write_text)
 
 TOP_ITEMS = 25
 
@@ -43,15 +46,39 @@ def load_suppressions(path: Path) -> list[dict]:
     good = []
     for s in read_json(path, []):
         try:
-            good.append({**s, "line": None if s.get("line") is None else int(s["line"]), "until": dt.date.fromisoformat(s["until"]) if s.get("until") else None})
-        except (AttributeError, TypeError, ValueError):
-            print(f"[warn] ignoring a suppression that cannot be read: {json.dumps(s)[:120]}", file=sys.stderr)
+            good.append({"id": str(s["id"]), **({"file": str(s["file"])} if "file" in s else {}), "line": None if s.get("line") is None else int(s["line"]),
+                         "until": dt.date.fromisoformat(s["until"]) if s.get("until") else None, "reason": redact(str(s.get("reason") or ""))})
+        except (AttributeError, KeyError, TypeError, ValueError):
+            print(f"[warn] ignoring a suppression that cannot be read: {redact(json.dumps(s))[:120]}", file=sys.stderr)
     return good
 
 
 def suppression(f: dict, sups: list[dict], today: dt.date) -> dict | None:
     return next((s for s in sups if s.get("id") == f["id"] and s.get("file", f["file"]) == f["file"] and s["line"] in (None, f["line"])
                  and (not s["until"] or s["until"] >= today)), None)
+
+
+def copy_inputs(rd: Path, prices: Path, labels: Path) -> None:
+    """The labels and prices this report uses, without notes or other free text. Renewed on every run."""
+    (rd / "pricing.json").unlink(missing_ok=True)
+    (rd / "labels.csv").unlink(missing_ok=True)
+    if prices.is_file():
+        models = as_dict(metrics.load_pricing(str(prices)).get("models"))
+        write_json(rd / "pricing.json", {"models": {redact(m): {k: v for k, v in as_dict(p).items() if known(v) is not None} for m, p in models.items()}})
+    if labels.is_file():
+        out = io.StringIO()
+        rows = csv.writer(out, lineterminator="\n")
+        columns = ("session_id", "success", "cost_usd")
+        rows.writerow(columns)
+        rows.writerows([redact(r.get(c) or "") for c in columns] for r in metrics.load_labels(str(labels)).values())
+        write_text(rd / "labels.csv", out.getvalue())
+
+
+def findings_of(rd: Path, name: str) -> list[dict]:
+    found = read_json(rd / f"{name}-findings.json", {}).get("findings")
+    if not isinstance(found, list):
+        raise SystemExit(f"{rd / name}-findings.json was just written but cannot be read. There is no report for this run.")
+    return found
 
 
 def item(f: dict, reason: str = "") -> str:
@@ -71,7 +98,14 @@ def run(argv=None) -> int:
     ap.add_argument("--out")
     a = ap.parse_args(argv)
     repo = Path(a.repo).resolve()
+    if a.labels and not Path(a.labels).is_file():
+        ap.error(f"--labels: no such file: {a.labels}")
     base = out_dir(repo, a.out)
+    with only_one(base, "weekly audit"):  # the steps below read each other's files
+        return audit(a, repo, base)
+
+
+def audit(a, repo: Path, base: Path) -> int:
     now = dt.datetime.now(dt.timezone.utc)
     week = iso_week(now)
     rd = base / "reports" / week
@@ -86,24 +120,17 @@ def run(argv=None) -> int:
     reasoning_audit.main(common)
     output_audit.main(common)
     workspace_audit.main(common)
-    # Take the current labels and prices on every run, and drop the copies of an earlier run in the same week.
-    for name, src in (("pricing.json", base / "pricing.json"), ("labels.csv", Path(a.labels) if a.labels else base / "labels.csv")):
-        if src.is_file():
-            write_text(rd / name, read_text(src))
-        elif name == "labels.csv" and a.labels:
-            ap.error(f"--labels: no such file: {src}")
-        else:
-            (rd / name).unlink(missing_ok=True)
+    copy_inputs(rd, base / "pricing.json", Path(a.labels) if a.labels else base / "labels.csv")
     split = (now - dt.timedelta(days=a.days)).isoformat()
     metrics.main(["compare", "--split", split] + common)
     estimate_gain.main(common)
 
-    all_f = [f for n in ("static", "reasoning", "output", "workspace") for f in read_json(rd / f"{n}-findings.json", {})["findings"]]
+    all_f = [f for n in ("static", "reasoning", "output", "workspace") for f in findings_of(rd, n)]
 
     state_path = base / "state.json"
     state = read_json(state_path, {})
-    if state.get("tool_version") != VERSION or not isinstance(state.get("findings"), dict):
-        state = {}  # another version finds other things; its findings are neither open nor resolved
+    if state.get("tool_version") != VERSION or state.get("repo") != str(repo) or not isinstance(state.get("findings"), dict):
+        state = {}  # another version finds other things, and another folder has others; they are neither open nor resolved here
     before = {i: p for i, p in as_dict(state.get("findings")).items() if isinstance(p, dict) and isinstance(p.get("weeks_open"), int)}
     sups = load_suppressions(base / "suppressions.json")
     today = now.date()
@@ -122,7 +149,7 @@ def run(argv=None) -> int:
         active.append(f)
     resolved = [i for i in before if i not in current and i not in {fkey(f) for f, _ in hidden}]
     weeks = [w for w in state.get("weeks", []) if w != week] if isinstance(state.get("weeks"), list) else []
-    write_json(state_path, {"tool_version": VERSION, "findings": current, "weeks": weeks + [week]})
+    write_json(state_path, {"tool_version": VERSION, "repo": str(repo), "findings": current, "weeks": weeks + [week]})
 
     # Staleness of the model knowledge this skill ships with.
     prof = load_profiles()
@@ -135,7 +162,7 @@ def run(argv=None) -> int:
         "safe_fixes": [f for f in active if f["kind"] == "safe-fix"],
         "needs_eval": [f for f in active if f["kind"] != "safe-fix" and f["severity"] in ("high", "medium")],
         "review_only": [f for f in active if f["kind"] != "safe-fix" and f["severity"] in ("low", "info")],
-        "suppressed": [{**f, "suppression_reason": str(s.get("reason", ""))} for f, s in hidden],
+        "suppressed": [{**f, "suppression_reason": s["reason"]} for f, s in hidden],
         "resolved_since_last_week": resolved,
         "model_profiles_age_days": age,
         "model_profiles_stale": stale_profiles,
@@ -148,8 +175,8 @@ def run(argv=None) -> int:
     left, bad = as_dict(got.get("excluded")), as_dict(got.get("skipped"))
     md = [f"# Weekly harness report {week}", "",
           f"Repo: {inert(repo)}. Window: last {a.days} days vs the {a.days} days before. Skill version {VERSION}.", "", f"> {DATA_NOTE}", "",
-          f"Sessions used: {got.get('sessions', 0)}. Left out: {left.get('other_project', 0)} from other projects, {left.get('unknown_project', 0)} with no known project. "
-          f"Replayed replies counted once: {got.get('replayed_replies', 0)}. Skipped: {bad.get('records', 0)} unreadable records, {bad.get('files', 0)} files.", ""]
+          f"Sessions kept: {got.get('sessions', 0)}. Left out: {left.get('other_project', 0)} from other projects, {left.get('unknown_project', 0)} with no known project. "
+          f"Replayed replies counted once: {got.get('replayed_replies', 0)}. Skipped: {bad.get('records', 0)} unreadable records, {bad.get('files', 0)} files (counted over all projects).", ""]
     stopped = read_json(rd / "static-findings.json", {}).get("checks_stopped_early")
     if stopped:
         md += [f"> Incomplete: {', '.join(stopped)} stopped early because a config file has an unexpected shape.", ""]
@@ -160,7 +187,7 @@ def run(argv=None) -> int:
         md.append(f"> {inert(w)}")
     for m in ("cost_per_session", "cost_per_success", "success_rate", "loop_sessions_rate", "truncation_rate", "cache_hit_mean", "assistant_turns_mean", "user_correction_rate"):
         x, y, rel = metrics.change_line(cmp_, m)
-        md.append(f"- {m}: {x} → {y} ({rel})" if x != rel else f"- {m}: unavailable")
+        md.append(f"- {m}: unavailable" if x == y == "unavailable" else f"- {m}: {x} → {y} ({rel if rel != 'unavailable' else 'no change shown'})")
     md += ["", "## Cleanup plan", "", "Check every item against the repo before you edit anything, whatever its severity.", "",
            f"- Safe fixes (do not change what an agent, model or endpoint does): {len(plan['safe_fixes'])}",
            f"- Need review (one at a time; measure those that change agent behavior): {len(plan['needs_eval'])}",
@@ -180,9 +207,11 @@ def run(argv=None) -> int:
     if hidden:
         severe = [(f, s) for f, s in hidden if f["severity"] == "high"]
         md += ["", "### Suppressed", "", f"suppressions.json hides {len(hidden)} findings, {len(severe)} of them high" + (":" if severe else "."), ""]
-        md += [item(f, str(s.get("reason") or "none")) for f, s in severe]
+        md += [item(f, s["reason"] or "none") for f, s in severe]
     if gain:
-        md += ["", "## Estimated value of the open items", "", f"Total (upper bound, overlapping): ${gain.get('total_weekly_usd')}/week. Details in gain-estimate.md."]
+        total = gain.get("total_weekly_usd")
+        md += ["", "## Estimated value of the findings", "", (f"Total (upper bound, overlapping, suppressed findings included): ${total[0]} to ${total[1]} per week." if total else "No estimate: no finding has one, or the costs it needs are unknown.")
+               + " Details in gain-estimate.md."]
     md += ["", "Raw outputs: static-findings.md, reasoning-findings.md, output-findings.md, workspace-findings.md, metrics-compare.md, gain-estimate.md in this folder."]
     write_text(rd / "report.md", "\n".join(md) + "\n")
     print(f"\nReport: {rd / 'report.md'}")

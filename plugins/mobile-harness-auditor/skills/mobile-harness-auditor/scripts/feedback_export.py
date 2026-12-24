@@ -6,7 +6,9 @@ Usage:
 
 The export is built from an allowlist: check ids, counts, numeric profiles and fixed codes. It never
 copies file names, paths, commands, rule text, evidence, session ids, repo names or raw model ids.
-Values outside the allowlist are dropped and counted, so free text cannot slip through.
+Values outside the allowlist are dropped and counted, so free text cannot slip through. The file holds: check ids
+with severity counts, numeric profiles of unnamed commands, session counts per tool and model family, verdict
+codes, and the OS name and Python version.
 
 verdicts.csv (written by whoever reviewed the findings) has the columns check_id,verdict,reason:
   verdict: correct | false_positive | unclear | missed   (missed = a real problem no check reported)
@@ -43,7 +45,7 @@ FILES = ("static", "reasoning", "output", "workspace")
 
 def load(path: Path):
     try:
-        data = json.loads(read_text(path))
+        data = json.loads(read_text(path, None))
     except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
