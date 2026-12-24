@@ -21,8 +21,8 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import (clip, command_family, finding, findings_markdown, load_config, noise_ratio, out_dir,  # noqa: E402
-                       read_jsonl, sort_findings, write_json)
+from hx_common import (clip, command_family, finding, findings_markdown, load_config, load_sessions, md as inert, noise_ratio,  # noqa: E402
+                       out_dir, redact, sort_findings, write_json, write_text)
 
 SHELL_TOOLS = {"Bash", "bash", "shell", "terminal", "run_shell_command", "exec"}
 BUILD_RE = re.compile(r"(gradlew?\b|xcodebuild|fastlane|tuist|bazel|swift build|\bpod install|assemble|bundle\w*|linkDebug|linkRelease|XCFramework)", re.I)
@@ -33,6 +33,7 @@ ROOT_GRADLE_RE = re.compile(r"gradlew?\s+(?:[^\s:;&|]\S*\s+)*(build|assemble\w*|
 KMP_ALL_TARGETS_RE = re.compile(r"(allTests|linkReleaseFramework\w*|assembleXCFramework|assemble\w*XCFramework|link\w*Ios\w*|iosX64|podPublish)", re.I)
 LOGCAT_UNFILTERED_RE = re.compile(r"adb(\s+-s\s+\S+)?\s+(shell\s+)?logcat(?!.*(--pid|-s\s|\*:|-t\s|-T\s|grep|--regex|-e\s))")
 LOGCAT_STREAM_RE = re.compile(r"adb(\s+-s\s+\S+)?\s+(shell\s+)?logcat(?!.*(-d\b|-t\s|-T\s|timeout|head))")
+UNREADABLE = "(command not readable)"
 UIDUMP_RE = re.compile(r"uiautomator\s+dump")
 
 
@@ -40,7 +41,7 @@ def _input(tc) -> dict:
     try:
         v = json.loads(tc.get("input") or "{}")
         return v if isinstance(v, dict) else {}
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError):
         return {}
 
 
@@ -63,12 +64,12 @@ def main(argv=None) -> int:
     cfg = load_config(repo)
     th = cfg["thresholds"]
     clis = set(cfg.get("cli_names") or []) | set(a.cli)
-    sessions = list(read_jsonl(Path(a.sessions) if a.sessions else od / "sessions.jsonl"))
+    sessions = load_sessions(Path(a.sessions) if a.sessions else od / "sessions.jsonl")
 
     fam = defaultdict(lambda: {"calls": 0, "tokens": [], "noise": [], "duration": [], "fails": 0, "sessions": set(),
                                "examples": [], "truncated": 0, "no_error_line_on_fail": 0, "ansi": 0, "kind": "other",
                                "raw_commands": defaultdict(int)})
-    total_tool_tokens = 0
+    total_tool_tokens = unreadable = 0
     findings = []
     per_session_builds = defaultdict(lambda: defaultdict(int))
 
@@ -87,16 +88,18 @@ def main(argv=None) -> int:
                 total_tool_tokens += st.get("tokens", 0)
                 if tc.get("name") not in SHELL_TOOLS:
                     continue
-                cmd = re.sub(r"\s+", " ", (_input(tc).get("command") or "")).strip()
-                if not cmd:
-                    continue
-                f = command_family(cmd, clis)
+                raw = _input(tc).get("command") or _input(tc).get("cmd")
+                cmd = re.sub(r"\s+", " ", redact(" ".join(map(str, raw)) if isinstance(raw, list) else raw)).strip()
+                if not cmd:  # the result still says whether it failed
+                    cmd = UNREADABLE
+                    unreadable += 1
+                f = UNREADABLE if cmd == UNREADABLE else command_family(cmd, clis)
                 d = fam[f]
                 d["calls"] += 1
                 d["raw_commands"][clip(cmd, 160)] += 1
                 d["sessions"].add(sid)
                 if st:
-                    d["tokens"].append(st["tokens"])
+                    d["tokens"].append(st.get("tokens", 0))
                     d["noise"].append(noise_ratio(st))
                     d["ansi"] += 1 if st.get("ansi") or st.get("cr_redraws", 0) > 0 else 0
                     d["truncated"] += 1 if st.get("truncated_by_harness") else 0
@@ -147,7 +150,7 @@ def main(argv=None) -> int:
                 if LOGCAT_STREAM_RE.search(cmd):
                     findings.append(finding("N08", "high", "Streaming logcat without -d / -t (never returns or floods context)", evidence=f"[{sid[:12]}] {clip(cmd, 160)}",
                                             fix="Use `adb logcat -d -t 500 --pid=$(adb shell pidof -s <pkg>) '*:W'` or a CLI evidence command that writes the log to a file and prints a summary.",
-                                            scope="evidence", kind="safe-fix", data={"session": sid}))
+                                            scope="evidence", data={"session": sid}))
                 elif LOGCAT_UNFILTERED_RE.search(cmd):
                     findings.append(finding("N09", "medium", "Logcat without pid/tag/level filter", evidence=f"[{sid[:12]}] {clip(cmd, 160)}",
                                             fix="Filter by --pid and level; dump to a file and grep it instead of returning the whole buffer.",
@@ -190,7 +193,7 @@ def main(argv=None) -> int:
         if d["ansi"] and d["ansi"] / d["calls"] > 0.3:
             findings.append(finding("N04", "medium", "ANSI colors or carriage-return redraws in agent output", evidence=f"{where}: {d['ansi']}/{d['calls']} calls",
                                     fix="Disable color and redraws when stdout is not a TTY and honor NO_COLOR; for Gradle use --console=plain.",
-                                    scope="cli-output", kind="safe-fix", data={"family": f}))
+                                    scope="cli-output", data={"family": f}))
         if d["no_error_line_on_fail"] >= 2:
             findings.append(finding("N05", sev_up, "Failures without a recognizable error line", evidence=f"{where}: {d['no_error_line_on_fail']} failed calls had no error/FAILED line",
                                     fix="On failure print one line per error with file:line and a hint, plus the log path; agents retry blindly when the cause is not visible (see R02).",
@@ -220,15 +223,17 @@ def main(argv=None) -> int:
     items = sort_findings(items)
     profiles.sort(key=lambda p: -p["tokens_total"])
     write_json(od / "command-families.json", {"total_tool_output_tokens": total_tool_tokens, "families": profiles})
-    write_json(od / "output-findings.json", {"findings": items})
+    write_json(od / "output-findings.json", {"findings": items, "unreadable_inputs": unreadable})
     md = findings_markdown("Command output and build/test audit", items)
+    if unreadable:
+        md += f"\n{unreadable} shell calls had no readable command; only their results were checked.\n"
     md += "\n## Command families by context cost\n\n| Family | Kind | Calls | Tokens total | p95/call | Share | Noise | p95 s | Fail |\n|---|---|---|---|---|---|---|---|---|\n"
     for p in profiles[:25]:
         noise = "" if p["noise_mean"] is None else f"{p['noise_mean']:.0%}"
         dur = "" if p["duration_p95"] is None else round(p["duration_p95"])
-        md += (f"| {p['family']} | {p['kind']} | {p['calls']} | {p['tokens_total']} | {p['tokens_p95']} | {p['context_share']:.0%} | "
+        md += (f"| {inert(p['family'])} | {p['kind']} | {p['calls']} | {p['tokens_total']} | {p['tokens_p95']} | {p['context_share']:.0%} | "
                f"{noise} | {dur} | {p['fail_rate']:.0%} |\n")
-    (od / "output-findings.md").write_text(md, encoding="utf-8")
+    write_text(od / "output-findings.md", md)
     print(json.dumps({"families": len(profiles), "tool_output_tokens": total_tool_tokens, "findings": len(items), "out": str(od)}, indent=2))
     return 0
 

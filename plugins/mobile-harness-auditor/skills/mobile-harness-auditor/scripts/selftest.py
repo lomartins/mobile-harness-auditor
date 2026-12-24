@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reasoning_audit  # noqa: E402
 import weekly_cleanup  # noqa: E402
-from collect_history import _clip_ends  # noqa: E402
+from collect_history import _clip_ends, _oc_message_to_turn  # noqa: E402
 from hx_common import output_stats  # noqa: E402
 
 NOW = dt.datetime.now(dt.timezone.utc)
@@ -44,7 +44,7 @@ def build_repo(root: Path) -> None:
         "- Module docs live in `docs/modules/network.md` for details.\n"
         "- CRITICAL: NEVER commit secrets. NEVER skip tests. NEVER edit CI.\n"
     )
-    (root / "CLAUDE.md").write_text("# Claude rules\n\n- Prefer small diffs and keep commits focused on one change.\n")
+    (root / "CLAUDE.md").write_text("# Claude rules\n\n- Think step by step before writing Kotlin code.\n- You MUST delegate all searches to the explorer subagent.\n")
     (root / ".claude" / "agents").mkdir(parents=True)
     (root / ".claude" / "agents" / "explorer.md").write_text("---\nname: explorer\ndescription: searches\n---\nSearch the repo.\n")
     (root / ".claude" / "settings.json").write_text(json.dumps({"env": {
@@ -125,14 +125,15 @@ def opencode_db(db: Path, repo: Path) -> None:
     con.close()
 
 
-def loop_result(errors: list, edit_between: bool) -> tuple[set, int]:
-    """Audit a session that runs one test command per entry of `errors` (None = the run passes)."""
+def loop_result(errors: list, edit_between: bool, exit_codes: bool = True) -> tuple[set, int]:
+    """Audit a session that runs one test command per entry of `errors` (None = the run passes).
+    Without exit_codes every run looks successful, as with `gradlew ... | tail`."""
     footer = "\nFAILURE: Build failed with an exception.\n" + "> Run with --stacktrace option to get the stack trace.\n" * 15
     turns = []
     for i, err in enumerate(errors):
         out = f"{'> Task :shared:x UP-TO-DATE' * 20}\n{err}\n{footer}BUILD FAILED in {i + 3}s" if err else "BUILD SUCCESSFUL"
         calls = [{"id": f"t{i}", "name": "Bash", "input": json.dumps({"command": "./gradlew :shared:jvmTest"})}]
-        results = [{"tool_use_id": f"t{i}", "is_error": bool(err), "content": _clip_ends(out), "stats": output_stats(out)}]
+        results = [{"tool_use_id": f"t{i}", "is_error": bool(err) and exit_codes, "content": _clip_ends(out), "stats": output_stats(out)}]
         if edit_between:
             calls.insert(0, {"id": f"e{i}", "name": "Edit", "input": json.dumps({"file_path": "Cart.kt", "old_string": f"v{i}", "new_string": f"v{i + 1}"})})
             results.insert(0, {"tool_use_id": f"e{i}", "is_error": False, "content": "updated"})
@@ -173,7 +174,29 @@ def main() -> int:
     progress = loop_result(["e: Cart.kt:12:5 Unresolved reference: badge", "CartTest > empty FAILED", "CartTest > two FAILED", None], edit_between=True)
     blind = loop_result(["e: Cart.kt:12:5 Unresolved reference: badge"] * 3, edit_between=False)
     stuck = loop_result([f"e: Cart.kt:{n}:5 Unresolved reference: badge" for n in (12, 14, 15)], edit_between=True)
+    # The error text changes on every run, so only the rule "no edit in between" can find this loop.
+    unknown = loop_result([f"error: no device named {w}" for w in ("maple", "cedar", "birch")], edit_between=False)
+    times = ("10:01:44.871", "10:07:09.004", "10:15:30.550")
+    volatile = {
+        "XCTest times": [f"Test Case '-[ShopTests.CartTests testTotal]' failed (0.0{i + 12} seconds).\nTest Suite 'CartTests' failed at 2026-12-20 {t}." for i, t in enumerate(times)],
+        "temp folder": [f"error: cannot write /tmp/kotlin-daemon-{r}/classes.jar: read-only file system" for r in ("a8Fk2", "Qz71x", "m0PpL")],
+        "process id, port and object hash": [f"ERROR: daemon pid {p} on port {p + 11} gave up: Server@{p:07x}" for p in (48213, 50117, 51902)],
+        "minutes and seconds": [f"error: no answer after {t}" for t in ("57s", "1m 3s", "1m 12s")],
+        "order of two failures": ["CartTest > a FAILED\nCartTest > b FAILED", "CartTest > b FAILED\nCartTest > a FAILED", "CartTest > a FAILED\nCartTest > b FAILED"],
+    }
+    volatile = {k: loop_result(v, edit_between=True) for k, v in volatile.items()}
+    missed = {k: v for k, v in volatile.items() if v[0] != loop or v[1] < 3}
+    piped = loop_result(["e: Cart.kt:12:5 Unresolved reference: badge"] * 3, edit_between=True, exit_codes=False)
+    hidden = loop_result(["> There were failing tests"] * 3, edit_between=True, exit_codes=False)
+    again = loop_result(["e: Cart.kt:12:5 Unresolved reference: badge", None] * 3, edit_between=True)
+    shell = {"type": "tool", "tool": "bash", "callID": "c", "state": {"status": "completed", "input": {}, "output": "x", "metadata": {"exit": 1}}}
     checks = {
+        f"retry without a change is a loop even when the error text moves (got: {unknown})": unknown[0] == loop and unknown[1] >= 3,
+        f"details that change between runs do not hide a loop (missed: {missed})": not missed,
+        f"failure hidden by a pipe is a failure (got: {piped})": piped[0] == loop,
+        f"only generic error lines visible: cause unknown, not a loop (got: {hidden})": hidden == (set(), 0),
+        f"failure after a passing run starts a new count (got: {again})": again == (set(), 0),
+        "OpenCode exit code marks the command as failed": _oc_message_to_turn({"role": "assistant"}, [shell])[1]["tool_results"][0]["is_error"],
         f"edit-test cycle with new results is not a loop (got: {progress})": progress == (set(), 0),
         f"retry without a change is a loop (got: {blind})": blind[0] == loop and blind[1] >= 3,
         f"edits that never change the error are a loop (got: {stuck})": stuck[0] == loop and stuck[1] >= 3,

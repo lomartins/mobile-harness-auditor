@@ -22,8 +22,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import (all_rules, clip, error_key, finding, findings_markdown, jaccard, out_dir, read_jsonl, shingles,  # noqa: E402
-                       sort_findings, tokens, write_json)
+from hx_common import (VERSION, all_rules, clip, error_key, finding, findings_markdown, jaccard, load_sessions, out_dir, read_json,  # noqa: E402
+                       redact, shingles, sort_findings, tokens, write_json, write_text)
 
 CONFLICT_RE = re.compile(
     r"(contradict\w*|conflict\w*|inconsistent|on the other hand the (rules?|instructions?)|"
@@ -40,7 +40,6 @@ CORRECTION_RE = re.compile(r"^\s*(no[,.! ]|wrong|that's not|stop|don't|revert|un
 
 READ_TOOLS = {"Read", "read", "view", "cat", "read_file"}
 EDIT_TOOLS = {"Edit", "MultiEdit", "edit", "str_replace_editor", "patch", "apply_patch", "Write", "write"}
-SHELL_TOOLS = {"Bash", "bash", "shell", "terminal"}
 
 
 def _hash(s: str) -> str:
@@ -51,7 +50,7 @@ def _input(tc) -> dict:
     try:
         v = json.loads(tc.get("input") or "{}")
         return v if isinstance(v, dict) else {"raw": v}
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError):
         return {"raw": tc.get("input")}
 
 
@@ -71,9 +70,10 @@ def _cmd_of(inp: dict) -> str | None:
 
 def count_stalled(seen: dict, key: str, edits: int, failure: str | None) -> int:
     """Length of the current run of `key` calls that could not or did not make progress: no edit since
-    the previous one, or the same failure as before. An edit with a new result starts a new run."""
+    the previous one, or the same known failure as before. An edit with a new result starts a new run.
+    `failure` is None for a call that passed and "" for a failure whose cause is not visible."""
     last_edits, last_failure, n = seen.get(key, (edits, None, 0))
-    n = n + 1 if edits == last_edits or (failure is not None and failure == last_failure) else 1
+    n = n + 1 if edits == last_edits or (failure and failure == last_failure) else 1
     seen[key] = (edits, failure, n)
     return n
 
@@ -131,16 +131,18 @@ def audit_session(s: dict, rules: list[dict], findings: list, rule_hits: Counter
             inp = _input(tc)
             sig = f"{tc.get('name')}|{_hash(json.dumps(inp, sort_keys=True, default=str))}"
             res = results_by_id.get(tc.get("id"))
-            failure = None
-            if res and res.get("is_error"):
-                failure = (res.get("stats") or {}).get("error_key") or error_key(res.get("content") or "")
+            failure, stats = None, (res or {}).get("stats") or {}
+            cmd = _cmd_of(inp)
+            if res and (res.get("is_error") or (cmd and stats.get("fail_marker"))):  # `gradlew ... | tail` fails with exit code 0
+                failure = stats["error_key"] if "error_key" in stats else error_key(redact(res.get("content")))
             stalled = count_stalled(seen_calls, sig, edits, failure)
             call_counts[sig] = max(call_counts[sig], stalled)
             if stalled >= 3:
                 loop_turns += 1
-            cmd = _cmd_of(inp)
             if failure is not None and cmd:
                 fail_counts[cmd] = max(fail_counts[cmd], count_stalled(seen_fails, cmd, edits, failure))
+            elif res and cmd:
+                seen_fails.pop(cmd, None)  # it passed: a later failure is a new problem
             if tc.get("name") in EDIT_TOOLS and res and not res.get("is_error"):
                 edits += 1
             p = _path_of(inp)
@@ -169,7 +171,7 @@ def audit_session(s: dict, rules: list[dict], findings: list, rule_hits: Counter
             if STALE_RE.search(sent) and r:
                 findings.append(finding("R08", "medium", "Agent hit a stale instruction (missing path, renamed thing)",
                                         file=r["file"], line=r["line"], evidence=f"[{model} {sid[:12]}] {sent}",
-                                        fix="Update or delete the rule; confirm against the repo.", scope=model, kind="safe-fix",
+                                        fix="Update or delete the rule; confirm against the repo.", scope=model,
                                         data={"session": sid, "turn": idx}))
     # session-level patterns
     for sig, n in call_counts.items():
@@ -222,7 +224,9 @@ def audit_session(s: dict, rules: list[dict], findings: list, rule_hits: Counter
             break
     score = loop_turns + 2 * sum(1 for n in fail_counts.values() if n >= 2) + repeated_reasoning
     return {"session_id": sid, "model": model, "source": s.get("source"), "loop_score": score, "truncations": truncations,
-            "errors": errors, "user_corrections": corrections, "assistant_turns": s.get("assistant_turns", 0)}
+            "errors": errors, "user_corrections": corrections, "assistant_turns": s.get("assistant_turns", 0),
+            # Scores are comparable only when this version both collected and scored the session.
+            "tool_version": VERSION if s.get("tool_version") == VERSION else "mixed"}
 
 
 def dedupe(items: list[dict]) -> list[dict]:
@@ -249,9 +253,9 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     repo = Path(a.repo).resolve()
     od = out_dir(repo, a.out)
-    sessions = list(read_jsonl(Path(a.sessions) if a.sessions else od / "sessions.jsonl"))
+    sessions = load_sessions(Path(a.sessions) if a.sessions else od / "sessions.jsonl")
     rules_path = Path(a.rules) if a.rules else od / "rules.json"
-    rules = json.loads(rules_path.read_text()) if rules_path.exists() else all_rules(repo)
+    rules = read_json(rules_path, []) or all_rules(repo)
 
     findings, scores = [], []
     rule_hits, rule_friction = Counter(), Counter()
@@ -279,7 +283,7 @@ def main(argv=None) -> int:
     write_json(od / "reasoning-findings.json", {"sessions": len(sessions), "findings": items,
                                                 "rule_hits": dict(rule_hits), "rule_friction": dict(rule_friction)})
     write_json(od / "session-scores.json", scores)
-    (od / "reasoning-findings.md").write_text(findings_markdown("Reasoning and history audit", items), encoding="utf-8")
+    write_text(od / "reasoning-findings.md", findings_markdown("Reasoning and history audit", items))
     by_id = Counter(f["id"] for f in items)
     with_reasoning = sum(1 for s in sessions if any(t.get("reasoning") for t in s["turns"]))
     print(json.dumps({"sessions": len(sessions), "sessions_with_reasoning_text": with_reasoning,
