@@ -33,7 +33,8 @@ _ANY = r"""(?P<v>\\?"[^"\n]*"|\\?'[^'\n]*'|\\?["']?[^\s"']+)"""  # quoted, or up
 
 
 def _rule(prefix: str, value: str, flags=re.I, tail: str = ""):
-    return re.compile(f"(?P<p>{prefix}){value}{tail}", flags)
+    opened = r'(?:@|""(?="))?' if value is _QUOTED else ""  # Objective-C @"x", and triple quotes on one line
+    return re.compile(f"(?P<p>{prefix}{opened}){value}{tail}", flags)
 
 
 _CLOSE = r"\\*[\"'`]?\]?"  # what may follow the name: `"password":`, `x["password"] =`
@@ -118,7 +119,7 @@ def _harmless(m, kind: str, code: bool) -> bool:
     if kind in ("quoted", "open"):
         return not password and (len(bare) < 8 or _SENTENCE.fullmatch(bare) is not None or (_FIELD.fullmatch(bare) is not None and re.search(_NAME, bare, re.I) is not None))
     word = bare.rstrip(".,;:)")
-    if not word.strip("|>+-") or word.lower() in _WORDS or _CALL.fullmatch(bare) or re.fullmatch(r"0x[0-9a-fA-F]{8}", word) or _task_path(m):
+    if not word.strip("|>+-@") or word.lower() in _WORDS or _CALL.fullmatch(bare) or re.fullmatch(r"0x[0-9a-fA-F]{8}", word) or _task_path(m):
         return True
     if m["n"][-3:].lower() == "pwd" and bare[0] in "/~.$":
         return True  # the working directory

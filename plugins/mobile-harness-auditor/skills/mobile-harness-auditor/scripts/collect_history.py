@@ -26,7 +26,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import (VERSION, as_dict, as_list, known, out_dir, output_stats, owner, parse_date, read_jsonl, read_text, redact,  # noqa: E402
+from hx_common import (VERSION, as_dict, as_list, keep, known, out_dir, output_stats, owner, parse_date, read_jsonl, read_text, redact,  # noqa: E402
                        redact_all, write_json, write_text)
 
 TEXT_LIMIT = 4000
@@ -127,7 +127,7 @@ def _claude_tool_result_text(block: dict) -> str:
 def parse_claude_file(path: Path, st: Stats) -> dict | None:
     """One file as a session. Besides turns, `turns` holds markers for recorded cost totals and for damage, at their
     place in the file: a total covers only what comes before it."""
-    sess = {"source": "claude-code", "session_id": path.stem, "file": str(path), "project": None, "parent_id": None,
+    sess = {"source": "claude-code", "session_id": path.stem, "file": str(path), "project": None, "projects": [], "parent_id": None,
             "harness_version": None, "turns": [], "cost_recorded": None, "is_subagent_file": "subagents" in path.parts}
     turns, replies, call_ts, skipped, seen = sess["turns"], {}, {}, Counter(), 0
     for d in read_jsonl(path, skipped):
@@ -135,7 +135,9 @@ def parse_claude_file(path: Path, st: Stats) -> dict | None:
             seen = skipped["unreadable"]
             turns.append({"role": "damage"})
         try:
-            sess["project"] = sess["project"] or _str(d.get("cwd"))
+            if _str(d.get("cwd")) and d["cwd"] not in sess["projects"]:
+                sess["projects"].append(d["cwd"])  # a session can move on to another folder
+                sess["project"] = sess["projects"][0]
             sess["harness_version"] = sess["harness_version"] or _name(d.get("version"))
             if _str(d.get("sessionId")):
                 sess["session_id"] = f"{d['sessionId']}:{path.stem}" if sess["is_subagent_file"] else d["sessionId"]
@@ -144,7 +146,7 @@ def parse_claude_file(path: Path, st: Stats) -> dict | None:
             good = True
             if kind == "cost-state":
                 good = known(d.get("totalCostUSD")) is not None
-                turns.append({"role": "cost", "total": float(d["totalCostUSD"])} if good else {"role": "damage"})
+                turns.append({"role": "cost", "total": float(d["totalCostUSD"]), "ts": d.get("timestamp")} if good else {"role": "damage"})
             elif kind == "assistant":
                 good = _claude_reply(d, turns, replies, call_ts, skipped)
                 if not good:
@@ -199,6 +201,12 @@ def _claude_reply(d: dict, turns: list, replies: dict, call_ts: dict, skipped: C
             calls.append({"id": _str(b.get("id")), "name": _name(b.get("name")) or "", "input": _tool_input(b.get("input"))})
     key = (_str(m.get("id")) or _str(d.get("requestId")) or _str(d.get("uuid")) or len(turns), _str(d.get("requestId")))
     a = replies.get(key)
+    if a and not key[1] and not UNIQUE_ID_RE.fullmatch(str(key[0])):  # a gateway may give every reply the same id
+        between = {t["role"] for t in turns[a["_at"]:]}
+        if "user" in between or ("tool" in between and a["stop_reason"]):
+            a = None  # another request
+        elif "tool" in between:
+            turns.append({"role": "damage"})  # one reply or two: the usage is unknown
     if a is None:
         a = replies[key] = {"role": "assistant", "ts": _time(d.get("timestamp")), "model": _name(m.get("model")), "requested_model": _name(d.get("requestedModel")), "effort": _name(d.get("effort")),
                             "is_sidechain": bool(d.get("isSidechain")), "text": "", "reasoning": "", "tool_calls": [], "stop_reason": None, "error": None, "usage": {},
@@ -213,6 +221,7 @@ def _claude_reply(d: dict, turns: list, replies: dict, call_ts: dict, skipped: C
     a["_text"] += texts
     a["_reasoning"] += thoughts
     a["tool_calls"] += calls
+    a["_at"] = len(turns)
     call_ts.update({c["id"]: parse_date(d.get("timestamp")) for c in calls})
     return True
 
@@ -269,6 +278,7 @@ def merge_files(sessions: list[dict], st: Stats) -> list[dict]:
         groups.setdefault(s["session_id"], []).append(s)
     for group in groups.values():
         first = group[0]
+        first["projects"] = list(dict.fromkeys(p for s in group for p in s["projects"] or [None]))  # None: nobody knows where a part comes from
         if len(group) == 1:
             continue
         merged, by_id, by_content, holds = [], {}, {}, []
@@ -324,16 +334,30 @@ def drop_replays(sessions: list[dict], st: Stats) -> list[dict]:
 
 def settle(s: dict) -> dict:
     """Replace the markers by what they say: the recorded total, if it covers every reply, and the damage."""
-    total = None
+    total = at = last = None
     for t in s["turns"]:
         if t["role"] == "cost":
-            total = t["total"]
+            total, at = t["total"], parse_date(t["ts"]) or last
         elif t["role"] == "damage" or (t["role"] == "assistant" and t["model"] != SYNTHETIC):
             total = None
-    s["cost_recorded"] = total
+        if t["role"] not in MARKERS and parse_date(t["ts"]):
+            last = max(filter(None, (last, parse_date(t["ts"]))))
+    s["cost_recorded"], s["_cost_at"] = total, at
     s["damaged"] = sum(1 for t in s["turns"] if t["role"] == "damage")
     s["turns"] = _turns(s)
     return s
+
+
+def check_totals(sessions: list[dict]) -> None:
+    """A recorded total includes the subagents that had finished. It is not used when one replied after it, or may have."""
+    by_id = {s["session_id"]: s for s in sessions}
+    for s in sessions:
+        parent = by_id.get(s["parent_id"])
+        if not parent or parent["cost_recorded"] is None:
+            continue
+        times = [parse_date(t["ts"]) for t in s["turns"] if t["role"] == "assistant" and t["model"] != SYNTHETIC]
+        if s["damaged"] or not parent["_cost_at"] or None in times or max(times, default=parent["_cost_at"]) > parent["_cost_at"]:
+            parent["cost_recorded"], parent["cost_note"] = None, "a subagent may have replied after the recorded total"
 
 
 def drop_opencode_forks(sessions: list[dict], st: Stats) -> list[dict]:
@@ -356,17 +380,26 @@ def drop_opencode_forks(sessions: list[dict], st: Stats) -> list[dict]:
 
 
 def collect_claude(base: Path, repo: Path | None, st: Stats) -> list[dict]:
-    out = []
+    out, elsewhere = [], set()
     for f in sorted(base.rglob("*.jsonl")) if base.is_dir() else []:
         s = parse_claude_file(f, st)
         if s and in_scope(s["project"], repo, st, s["parent_id"]):
             out.append(s)
+        if s and repo and any(owner(p, repo) != "ok" for p in s["projects"] or [None]):
+            elsewhere.add(s["session_id"])
+    mixed = elsewhere & {s["session_id"] for s in out}  # one session, several projects
+    if mixed:
+        st.excluded["mixed_projects"] = len(mixed)
+        st.lost_subagents.update(_str(s["parent_id"]) for s in out if s["session_id"] in mixed)
+        out = [s for s in out if not mixed & {s["session_id"], s["parent_id"]}]
     out = [settle(s) for s in drop_replays(merge_files(out, st), st)]
+    check_totals(out)
     for s in out:
+        s.pop("_cost_at")
         for t in s["turns"]:
             if t["role"] == "assistant":
                 t["text"], t["reasoning"] = _clip("".join(t["_text"]), TEXT_LIMIT), _clip("".join(t["_reasoning"]), TEXT_LIMIT)
-            for k in ("_id", "_uuids", "_text", "_reasoning"):
+            for k in ("_id", "_uuids", "_text", "_reasoning", "_at"):
                 t.pop(k, None)
     return out
 
@@ -568,7 +601,11 @@ def main(argv=None) -> int:
         ap.error("--since and --until need a date such as 2026-12-01")
     if Path(a.outfile).name != a.outfile:
         ap.error("--outfile is a file name; use --out for the folder")
-    od = out_dir(repo, a.out)
+    od = out_dir(repo, a.out, a.outfile)
+    path = od / a.outfile
+    keep(os.path.expanduser(a.opencode_db), *(glob.glob(os.path.expanduser(a.opencode_export)) if a.opencode_export else ()))
+    if path.exists() and path.stat().st_size and not {"session_id", "turns"} <= next(read_jsonl(path), {}).keys():
+        raise SystemExit(f"{path} is not a history that this tool collected, so it is not replaced. Move it, or choose another name or folder.")
 
     st = Stats()
     opencode = {s["session_id"]: s for s in collect_opencode_exports(a.opencode_export, scope, st)} if a.opencode_export else {}
@@ -578,7 +615,6 @@ def main(argv=None) -> int:
     start = starts(sessions)
     kept = [s for s in sessions if not start(s) or since <= start(s) < until]
 
-    path = od / a.outfile
     write_text(path, "".join(json.dumps(s, ensure_ascii=False, default=str) + "\n" for s in kept))
     summary = {"tool_version": VERSION, "sessions": len(kept), "by_source": dict(Counter(s["source"] for s in kept)),
                "by_model": dict(Counter(s["primary_model"] or "?" for s in kept)), "window": [since.isoformat(), until.isoformat()],

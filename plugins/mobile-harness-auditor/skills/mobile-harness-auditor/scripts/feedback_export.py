@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import os
 import platform
@@ -27,7 +28,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import as_dict, as_list, check_output, model_family, number as finite, read_jsonl, read_text, write_json  # noqa: E402
+from hx_common import as_dict, as_list, check_output, keep, model_family, number as finite, read_jsonl, read_text, write_json  # noqa: E402
 
 VERDICTS = {"correct", "false_positive", "unclear", "missed"}
 REASONS = {
@@ -84,14 +85,12 @@ def build(d: Path, verdicts: Path | None) -> dict:
         roles["turns_with_tool_calls"] += sum(1 for t in turns if t.get("tool_calls"))
 
     reviews: Counter = Counter()
-    if verdicts and verdicts.exists():
-        with verdicts.open(newline="", encoding="utf-8") as fh:
-            for r in csv.DictReader(fh):
-                cid, v, why = ((r.get(k) or "").strip() for k in ("check_id", "verdict", "reason"))
-                if (CHECK_ID_RE.fullmatch(cid) or cid == "NONE") and v in VERDICTS and why in REASONS:
-                    reviews[(cid, v, why)] += 1
-                else:
-                    dropped += 1
+    for r in csv.DictReader(io.StringIO(read_text(verdicts, None).lstrip("\ufeff"))) if verdicts else ():
+        cid, v, why = ((r.get(k) or "").strip() for k in ("check_id", "verdict", "reason"))
+        if (CHECK_ID_RE.fullmatch(cid) or cid == "NONE") and v in VERDICTS and why in REASONS:
+            reviews[(cid, v, why)] += 1
+        else:
+            dropped += 1
     return {
         "format": 1, "python": platform.python_version(), "os": platform.system(), "outputs_present": present,
         "sessions": {"by_source": dict(sources), "by_model_family": dict(models), "with_reasoning_text": with_reasoning, **roles},
@@ -111,10 +110,15 @@ def main(argv=None) -> int:
     d = Path(a.dir)
     if not d.is_dir():
         ap.error("--dir does not exist")
+    if a.verdicts and not Path(a.verdicts).is_file():
+        ap.error(f"--verdicts: no such file: {a.verdicts}")
+    out = Path(a.out) if a.out else d / "feedback.json"
+    if a.out and out.exists() and "findings_by_check" not in (load(out) or {}):
+        ap.error(f"--out: {out} exists and is not an earlier export, so it is not replaced")
+    keep(a.verdicts)
     full = Path(os.path.abspath(d))
     check_output(d, next((p.parent for p in full.parents if p.name == ".harness-audit"), full))
     res = build(d, Path(a.verdicts) if a.verdicts else None)
-    out = Path(a.out) if a.out else d / "feedback.json"
     write_json(out, res)
     print(json.dumps(res, indent=2))
     return 0

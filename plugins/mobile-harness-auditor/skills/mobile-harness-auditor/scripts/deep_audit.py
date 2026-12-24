@@ -15,8 +15,9 @@ severe. State is saved after each session: run the same command again to resume.
 command samples changed, the audit starts again: a result may depend on any file.
 Create a file named STOP in the deep/ folder to stop after the sessions in progress. Delete it to resume.
 
---samples names a weekly report folder, whose sessions.jsonl gives real command output. Only sessions of --repo are
-taken from it. `plan` shows them, and `run` keeps using exactly those until another --samples or --no-samples.
+--samples names a weekly report folder, whose sessions.jsonl gives real command output. Only sessions that worked in
+--repo alone are taken from it. Each `plan` chooses anew: without --samples it sends no command output. `run` without
+an option uses exactly what the last plan or run showed.
 
 Limits: --max-usd is the total for the output folder, earlier runs included. No session starts without a
 free share of it, a session without a reported cost counts as its whole share, and running sessions are
@@ -38,6 +39,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,7 +52,7 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import (DATA_NOTE, VERSION, append_jsonl, git, git_paths, git_run, inside, known, load_sessions, md, nested_repos,  # noqa: E402
+from hx_common import (DATA_NOTE, VERSION, append_jsonl, as_list, check_private, git, git_run, inside, known, load_sessions, make_dir, md, nested_repos,  # noqa: E402
                        number, only_one, out_dir, owner, read_json, read_jsonl, read_text, redact, redact_all, write_text)
 
 CATEGORIES = ["instructions", "skills", "cli", "build", "test", "ci", "deps", "docs", "security", "structure"]
@@ -192,11 +194,14 @@ def redact_file(name: str, data: bytes) -> bytes:
     return redact(text, code=path.suffix.lower() in CODE_SUFFIXES or path.name in CODE_NAMES).encode("utf-8")
 
 
-def copy_repo(repo: Path, commit: str, dest: Path, snap: Path, left_out: Counter) -> list[tuple[Path, bytes]]:
+def copy_repo(repo: Path, commit: str, objects: Path, dest: Path, left_out: Counter) -> list[tuple[Path, bytes]]:
     """Write the files of `commit` below `repo` to `dest`, straight from git's object store: nothing is checked out,
     so no filter, hook or attribute applies and no git data is copied. Returns the links, to be made last."""
     small, links, size = [[]], [], 0
-    for entry in git_paths(repo, "ls-tree", "-r", "-l", "-z", commit):
+    listed = git_run(repo, "ls-tree", "-r", "-l", "-z", commit, objects=objects)
+    if listed is None:
+        raise SystemExit(f"git could not list the files of {repo}. {NO_FILES}")
+    for entry in map(os.fsdecode, filter(None, listed.split(b"\0"))):
         meta, _, name = entry.partition("\t")
         mode, kind, sha, length = meta.split()
         if kind != "blob":
@@ -214,7 +219,7 @@ def copy_repo(repo: Path, commit: str, dest: Path, snap: Path, left_out: Counter
                 size = 0
             small[-1].append((mode, sha, name))
     for batch in small:
-        out = git_run(repo, "cat-file", "--batch", data="".join(f"{sha}\n" for _, sha, _ in batch).encode(), timeout=600) if batch else b""
+        out = git_run(repo, "cat-file", "--batch", data="".join(f"{sha}\n" for _, sha, _ in batch).encode(), timeout=600, objects=objects) if batch else b""
         if out is None:
             raise SystemExit(f"git could not read the files of {repo}.")
         at = 0
@@ -222,7 +227,7 @@ def copy_repo(repo: Path, commit: str, dest: Path, snap: Path, left_out: Counter
             end = out.index(b"\n", at)
             head = out[at:end].split()
             if len(head) != 3:  # "<id> missing", for example in a partial clone
-                left_out["missing from the local git data"] += 1
+                left_out[MISSING] += 1
                 at = end + 1
                 continue
             body = out[end + 1 : end + 1 + int(head[2])]
@@ -238,62 +243,80 @@ def copy_repo(repo: Path, commit: str, dest: Path, snap: Path, left_out: Counter
     return links
 
 
-def foreign_git_data(repo: Path, root: Path) -> str | None:
-    """Why the git data of `repo` cannot be trusted to be its own, or None. A project that arrives as an archive could
-    lead to a private repo next to it, whose files would then be sent to the model. What git reports about the work
-    tree does not count here, because the other repo's config decides it. Normal clones, worktrees and submodules
-    pass; other layouts are refused rather than analysed."""
-    reported = git(repo, "rev-parse", "--absolute-git-dir")
-    if not reported:
-        return "cannot be read"
-    top = next((p for p in (repo, *repo.parents) if os.path.lexists(p / ".git")), repo)
-    own = Path(reported).resolve()
-    common = (own / (read_text(own / "commondir").strip() or ".")).resolve()
-    homes = (top, root)
-    if not (inside(own, top) or inside(own, root)):
-        # Worktrees and submodules live elsewhere, and their git data names the folder it belongs to.
-        if common != own:
-            back = read_text(own / "gitdir").strip()
-            ours = back and own.parent == common / "worktrees" and (own / back).resolve() == (top / ".git").resolve()
+MISSING = "missing from the local git data"
+NO_FILES = "In a clone made with --no-checkout or --filter, run `git checkout` first."
+
+
+def git_objects(repo: Path) -> Path | None:
+    """The folder with the git objects of `repo`; None when it is not in a repo, ValueError when it is not certain that
+    they are its own. A project that arrives as an archive could lead to a private repo next to it, whose files would
+    then be sent to the model. Contents come from this folder only, so it is all we have to trust: refs, HEAD and
+    config can at most name a commit that it does not hold. Accepted is what git itself makes: a .git folder, or a
+    .git file whose worktree or submodule data names this folder back."""
+    top = next((p for p in (repo, *repo.parents) if os.path.lexists(p / ".git")), None)
+    if top is None:
+        return None
+
+    def named_in(file: Path, start: bytes = b"") -> Path:
+        """The path in a file, which must be one line as git writes it. Nothing is stripped or cut off."""
+        raw = file.read_bytes() if stat.S_ISREG(os.lstat(file).st_mode) else b""
+        if not (raw.startswith(start) and raw.endswith(b"\n") and raw.count(b"\n") == 1):
+            raise ValueError(f"has an unusual {file.name} file")
+        return file.parent / os.fsdecode(raw[len(start):-1])
+    common = top / ".git"
+    worktree = False
+    if not stat.S_ISDIR(os.lstat(common).st_mode):
+        common = own = named_in(common, b"gitdir: ").resolve(strict=True)
+        worktree = own.parent.name == "worktrees" and os.path.lexists(own / "commondir")
+        if worktree:
+            common, back = own.parent.parent, named_in(own / "gitdir")
+            ours = named_in(own / "commondir") == own / "../.." and back.name == ".git" and os.path.samefile(back.parent, top)
         else:
-            tree = git(repo, "config", "--file", str(own / "config"), "core.worktree")
-            ours = tree and (own / tree).resolve() == top.resolve()
+            tree = git_run(repo, "config", "--file", str(own / "config"), "core.worktree")
+            ours = "modules" in own.parts and tree and os.path.samefile(own / os.fsdecode(tree[:-1]), top)
         if not ours:
-            return "belongs to another folder"
-        homes = (common,)
-    parts = [own / "HEAD", common, *(common / n for n in ("objects", "refs", "packed-refs", "reftable"))]
-    for folder in (own / "refs", common / "objects", common / "refs", common / "reftable"):
-        parts += [Path(cur, n) for cur, dirs, files in os.walk(folder) for n in dirs + files if os.path.islink(os.path.join(cur, n))]
-    if not all(any(inside(p, h) for h in homes) for p in parts):
-        return "belongs to another folder"
-    if read_text(common / "objects/info/alternates").strip():  # these can lead on to further folders
-        return "borrows files from another folder (`git clone --shared` or `--reference`)"
-    return None
+            raise ValueError("belongs to another folder")
+    for cur, dirs, files in os.walk(common):
+        for n in dirs + files:
+            if os.path.islink(os.path.join(cur, n)) and os.path.basename(cur) != "hooks":  # people link their hooks, and we run none
+                raise ValueError(f"is not as git makes it: {os.path.join(cur, n)} is a link")
+    if os.path.lexists(common / "objects/info/alternates"):
+        raise ValueError("borrows files from another folder (`git clone --shared` or `--reference`)")
+    if os.path.lexists(common / "commondir"):
+        raise ValueError("is not as git makes it: it has a commondir file")
+    return common / "objects"
 
 
 def snapshot(root: Path, od: Path) -> dict:
     """Copy the committed files of each repo to od/snapshot. The agent and the evidence check both read from there.
     Always made again: an older copy may be incomplete, or may not be ours."""
     snap = od / "snapshot"
-    commits = {("." if r == root else str(r.relative_to(root))): git(r, "rev-parse", "--verify", "HEAD^{commit}") for r in (root, *nested_repos(root))}
-    commits = {k: v for k, v in commits.items() if v}
+    commits, objects = {}, {}
+    for r in (root, *nested_repos(root)):
+        name = "." if r == root else str(r.relative_to(root))
+        try:
+            objects[name] = git_objects(r)
+        except (OSError, RuntimeError, ValueError) as e:  # also a link loop, a name too long, NUL in a path
+            why = str(e) if type(e) is ValueError else "cannot be read"
+            raise SystemExit(f"The git data of {r} {why}, so its files are not audited. Make a fresh clone with `git clone` and audit that.")
+        commit = git_run(r, "rev-parse", "--verify", "HEAD^{commit}", objects=objects[name]) if objects[name] else None
+        if commit:
+            commits[name] = commit.decode().strip()
     if not commits:
         raise SystemExit("No git repo with a commit found under --repo. The deep audit reads committed files.")
-    for name in commits:
-        try:
-            why = foreign_git_data(root / name, root)
-        except (OSError, RuntimeError, ValueError):  # link loop, name too long, NUL in a path
-            why = "cannot be read"
-        if why:
-            raise SystemExit(f"The git data of {root / name} {why}, so its files are not audited. Clone the repo normally and audit the clone.")
+    if snap.is_dir() and not (od / "state.json").exists():
+        raise SystemExit(f"{snap} exists, but nothing shows that it is a copy made by this tool, so it is not replaced. Move or delete it, or choose another folder with --out.")
+    if not (od / "state.json").exists():
+        write_text(od / "state.json", "{}")  # from now on the copy is ours, also when we are killed
     if snap.is_dir():
         shutil.rmtree(snap)
     elif snap.exists():
         snap.unlink()
     snap.mkdir()
+    check_private(od.parent, "deep/snapshot")  # the folder itself: rules of the project, copied into it, could re-include files
     searchable.cache_clear()
     left_out: Counter = Counter()
-    links = [x for name, commit in sorted(commits.items()) for x in copy_repo(root / name, commit, snap / name, snap, left_out)]
+    links = [x for name, commit in sorted(commits.items()) for x in copy_repo(root / name, commit, objects[name], snap / name, left_out)]
     for path, target in links:  # after every file, so that nothing is ever written through a link
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -306,7 +329,7 @@ def snapshot(root: Path, od: Path) -> dict:
             path.unlink()
             left_out["that are links to a place outside the repo or to nothing"] += 1
     if not any(True for _ in copied_files(snap)):
-        raise SystemExit(f"No tracked files below {root}. Pass the repo root, or a folder of it that has committed files, with --repo.")
+        raise SystemExit(f"No tracked files below {root}. Pass the repo root, or a folder of it that has committed files, with --repo.{' ' + NO_FILES if MISSING in left_out else ''}")
     return {"commits": commits, "folder": git(root, "rev-parse", "--show-prefix") or "", "left_out": dict(left_out)}
 
 
@@ -385,7 +408,8 @@ def command_samples(source: Path, root: Path) -> dict:
     again: the folder may come from another project, or from a collection with --all-projects."""
     seen, blocks, used, left = set(), [], [], Counter()
     for s in load_sessions(source):
-        who = owner(s.get("project"), root) if s.get("tool_version") == VERSION else "other_version"
+        places = {owner(p, root) for p in (s.get("project"), *as_list(s.get("projects")))}
+        who = "other_version" if s.get("tool_version") != VERSION else places.pop() if len(places) == 1 else "mixed_projects"
         if who != "ok":
             left[who] += 1
             continue
@@ -513,10 +537,15 @@ class Runner:
             for sig, wait in ((None, limit - grace), (signal.SIGINT, grace), (signal.SIGKILL, 5)):
                 if sig or self.interrupted:
                     self.kill(proc, sig or signal.SIGINT)
-                try:
-                    return proc.wait(timeout=min(wait, 5) if self.interrupted else wait)
-                except subprocess.TimeoutExpired:
-                    self.out_of_time = self.out_of_time or left <= SESSION_SECONDS
+                end, stopping = time.monotonic() + wait, False
+                while (now := time.monotonic()) < end:  # short steps: the audit can be stopped while we wait
+                    if self.interrupted and not stopping:
+                        end, stopping = min(end, now + 5), True
+                    try:
+                        return proc.wait(timeout=max(0.01, min(0.5, end - now)))
+                    except subprocess.TimeoutExpired:
+                        pass
+                self.out_of_time = self.out_of_time or left <= SESSION_SECONDS
             return None
         finally:
             self.kill(proc, signal.SIGKILL)
@@ -862,7 +891,7 @@ def load_state(path: Path, root: Path) -> dict | None:
 def prepare(root: Path, od: Path, old: dict | None, samples: dict | None) -> dict:
     """Make the copy and the units. Earlier results stay only when every input is the same: a finding, a verdict
     or a clean answer can depend on files outside its unit, and nobody records which ones were read.
-    Without new `samples` the ones of the earlier run stay, since those are what the user has seen and approved."""
+    `samples` is None to keep those of the last plan or run, which are what the user has seen."""
     base = snapshot(root, od)
     samples = samples or (old["samples"] if old else NO_SAMPLES)
     units = make_units(od / "snapshot", base["commits"], samples["text"])
@@ -875,7 +904,7 @@ def prepare(root: Path, od: Path, old: dict | None, samples: dict | None) -> dic
             f["tries"] = 0
         old["samples"] = samples
         return old
-    if (od / "state.json").exists() and (not old or any(u["status"] == "done" for u in old["units"])):
+    if read_text(od / "state.json").strip() not in ("", "{}") and (not old or any(u["status"] == "done" for u in old["units"])):
         os.replace(od / "state.json", od / "previous-state.json")
         if old:
             print(f"[info] The commits or the command samples changed, so the audit has to start again. The old results are in {od / 'previous-state.json'}.", file=sys.stderr)
@@ -900,7 +929,7 @@ def main(argv=None) -> int:
     ap.add_argument("--max-units", type=int, default=0, help="Pilot: audit only the first N pending units")
     group = ap.add_mutually_exclusive_group()
     group.add_argument("--samples", metavar="WEEKLY_FOLDER", help="Weekly report folder whose recorded command output is audited too, for example .harness-audit/reports/2026-W52")
-    group.add_argument("--no-samples", action="store_true", help="Drop the command samples of an earlier plan or run")
+    group.add_argument("--no-samples", action="store_true", help="Send no command output, as `plan` does by default")
     a = ap.parse_args(argv)
     if a.engine == "claude":
         a.model = a.model or "claude-sonnet-5-6"
@@ -922,7 +951,9 @@ def main(argv=None) -> int:
     if source and not source.is_file():
         ap.error(f"--samples: {source} does not exist. Pass the folder of a weekly report.")
     od = out_dir(root, a.out) / "deep"
-    od.mkdir(exist_ok=True)
+    if source and inside(source, od):
+        ap.error("--samples: this is the folder of the deep audit. Pass the folder of a weekly report.")
+    make_dir(od)
     state_path = od / "state.json"
 
     if a.cmd in ("status", "report"):
@@ -939,7 +970,7 @@ def main(argv=None) -> int:
         return 0
 
     with only_one(od, "deep audit"):
-        state = prepare(root, od, load_state(state_path, root), command_samples(source, root) if source else NO_SAMPLES if a.no_samples else None)
+        state = prepare(root, od, load_state(state_path, root), command_samples(source, root) if source else NO_SAMPLES if a.no_samples or a.cmd == "plan" else None)
 
         def save():
             save_json(state_path, state)
@@ -955,6 +986,7 @@ def main(argv=None) -> int:
             ap.error(f"{a.engine} is not on PATH")
         if a.engine == "opencode":  # an empty repo, so that OpenCode does not take the audited one around it as its project
             git_run(od, "init", "-q", "--template=", str(od / "snapshot"))
+        print(f"Command output sent: {', '.join(map(md, state['samples']['sessions'])) or 'none'}", flush=True)
         r = Runner(a, od, start, lambda: bool(severe_open(state)))
         before = {}
         if threading.current_thread() is threading.main_thread():

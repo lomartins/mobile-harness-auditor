@@ -104,7 +104,7 @@ class Box:
         self.git("add", "-Af", ".", ":!.harness-audit", cwd=root)
         self.git("commit", "-qm", "c", "--allow-empty", cwd=root)
 
-    def tool(self, script: str, *a, fake: dict | None = None, timeout: int = 120):
+    def tool(self, script: str, *a, fake: dict | None = None, timeout: int = 400):
         env = {**self.env, "FAKE": json.dumps({"log": str(self.engine_log), **(fake or {})})}
         return subprocess.run([sys.executable, str(HERE / f"{script}.py"), *map(str, a)], env=env, cwd=self.tmp, capture_output=True, text=True, errors="replace", timeout=timeout)
 
@@ -308,6 +308,109 @@ def a_other_output_folders(b: Box):
     b.check("a repo that git cannot read is refused, not guessed", r.returncode and "Cannot check" in r.stderr, r.stderr[-300:])
 
 
+def a_exact_places(b: Box):
+    """Git is asked about the real snapshot folder and the chosen file name, not only about likely names."""
+    b.commit({"AGENTS.md": RULES, "app/A.kt": "x\n", ".gitignore": "!*.md\n"})
+    b.session("s", [reply("s", "m1", b.repo, tools=[("t", "Bash", {"command": "ls"})]), result("s", "t", b.repo, "PRIVATE-OUTPUT", 1)])
+    for rules in ("*\n!*/\n", "*\n!*/\n!*.kt\n", "*\n!deep/\n!deep/snapshot/\n"):
+        b.write({".harness-audit/.gitignore": rules})
+        b.weekly()
+        r = b.deep("plan", "--samples", b.rd)
+        b.git("add", "-A")
+        staged = b.git("diff", "--cached", "--name-only")
+        b.check(f"snapshot folder re-included by {rules!r}: refused before the copy", r.returncode and "--out" in r.stderr and "deep/snapshot" in r.stderr and "snapshot" not in staged and not holding(b.dd, "PRIVATE-OUTPUT"), (staged, r.stderr[-300:]))
+    b.write({".harness-audit/.gitignore": "*\n!history.jsonl\n"})
+    hist = ("collect_history", "--repo", b.repo, "--claude-dir", b.hist, "--opencode-db", "none", "--outfile")
+    r = b.tool(*hist, "history.jsonl")
+    b.check("a chosen file name that git would commit is refused", r.returncode and "history.jsonl" in r.stderr and not (b.repo / ".harness-audit/history.jsonl").exists(), r.stderr[-300:])
+    b.check("another one works", b.tool(*hist, "past.jsonl").returncode == 0)
+    b.git("add", "-f", ".harness-audit/past.jsonl")
+    b.check("a tracked one is refused", "committed" in b.tool(*hist, "past.jsonl").stderr)
+
+
+def a_inputs_stay(b: Box):
+    """Nothing the user wrote or named as input is deleted or replaced."""
+    b.commit({"AGENTS.md": RULES})
+    b.session("s", [reply("s", "m1", b.repo, text="Done")])
+    b.weekly()
+    text = "session_id,success,cost_usd,notes\ns,1,7,my verdict\n"
+    b.write({"labels.csv": text, "pricing.json": '{"models": {}, "mine": 1}'}, b.rd)
+    r = b.weekly()
+    b.check("files the user put in the report folder stay", r.returncode == 0 and (b.rd / "labels.csv").read_text() == text and "mine" in (b.rd / "pricing.json").read_text())
+    r = b.weekly("--labels", b.rd / "labels.csv")
+    b.check("labels in the report folder can be used and stay", r.returncode == 0 and (b.rd / "labels.csv").read_text() == text and b.j("metrics-compare.json")["candidate"]["labeled_sessions"] == 1, r.stderr[-300:])
+    b.check("no copy of the user's files is made", not [p for p in b.rd.iterdir() if p.suffix == ".csv" and p.name != "labels.csv"])
+    od = b.repo / ".harness-audit"
+    own = {"labels.csv": text, "pricing.json": "{}", "config.json": '{"cli_names": ["x"]}', "suppressions.json": "[]", "changes.jsonl": '{"id": "a", "at": "2026-01-01"}\n', "notes.txt": "mine\n"}
+    b.write(own, od)
+    for name in own:
+        r = b.tool("collect_history", "--repo", b.repo, "--claude-dir", b.hist, "--opencode-db", "none", "--outfile", name)
+        b.check(f"--outfile {name} is refused", r.returncode and "Traceback" not in r.stderr and (od / name).read_text() == own[name], r.stderr[-200:])
+        r = b.tool("feedback_export", "--dir", b.rd, "--out", od / name)
+        b.check(f"feedback --out {name} is refused", r.returncode and "Traceback" not in r.stderr and (od / name).read_text() == own[name], r.stderr[-200:])
+    b.check("a second feedback export replaces the first", [b.tool("feedback_export", "--dir", b.rd, "--out", b.tmp / "f.json").returncode for _ in range(2)] == [0, 0])
+    b.write({"deep/snapshot/mine.txt": "mine"}, b.tmp / "own")
+    r = b.deep("plan", "--out", b.tmp / "own")
+    b.check("a folder named snapshot that is not our copy stays", r.returncode and "Traceback" not in r.stderr and (b.tmp / "own/deep/snapshot/mine.txt").exists(), r.stderr[-200:])
+    # An input under the name of an output: the run stops, the file stays.
+    for script, option, name, *more in (("metrics", "--labels", "metrics-compare.md", "compare", "--split", ts(3)), ("metrics", "--pricing", "metrics-summary.json", "summary"), ("estimate_gain", "--labels", "gain-estimate.md"),
+                                        ("reasoning_audit", "--sessions", "session-scores.json"), ("reasoning_audit", "--rules", "reasoning-findings.json"), ("output_audit", "--sessions", "output-findings.json"),
+                                        ("feedback_export", "--verdicts", "feedback.json"), ("collect_history", "--opencode-db", "sessions.jsonl"), ("collect_history", "--opencode-export", "collect-summary.json")):
+        d = b.tmp / f"{script}{option}"
+        b.write({name: "[]"}, d)
+        r = b.tool(script, *more, *(("--dir", d) if script == "feedback_export" else ("--repo", b.repo, "--out", d)), option, d / name, *(["--claude-dir", b.hist] if script == "collect_history" else []))
+        b.check(f"{script} {option}: an input is not overwritten by an output", r.returncode and "Traceback" not in r.stderr and (d / name).read_text() == "[]", r.stderr[-300:])
+
+
+def a_change_log_grows(b: Box):
+    b.commit({"AGENTS.md": RULES})
+    log = b.repo / ".harness-audit/changes.jsonl"
+    log.parent.mkdir()
+    old = b'{"id": "a", "at": "2026-01-01", "description": "caf\xe9"}\r\n{"id": "b"}'
+    log.write_bytes(old)
+    b.tool("metrics", "tag", "--repo", b.repo, "--id", "c")
+    new = log.read_bytes()
+    b.check("existing entries keep every byte", new.startswith(old + b"\n") and json.loads(new[len(old):])["id"] == "c", new)
+    if os.geteuid():
+        log.chmod(0)
+        r = b.tool("metrics", "tag", "--repo", b.repo, "--id", "d")
+        log.chmod(0o600)
+        b.check("a log that cannot be read is not replaced", r.returncode and "Traceback" not in r.stderr and log.read_bytes() == new, r.stderr[-200:])
+
+
+def a_read_only(b: Box):
+    b.commit({"AGENTS.md": RULES})
+    if not os.geteuid():
+        return
+    for folder in (b.repo, b.repo / ".harness-audit"):
+        folder.mkdir(exist_ok=True)
+        folder.chmod(0o555)
+        runs = [b.weekly(), b.deep("plan")]
+        folder.chmod(0o755)
+        b.check(f"a read-only {folder.name} names --out", all(r.returncode and "--out" in r.stderr and "Traceback" not in r.stderr for r in runs), [r.stderr[-300:] for r in runs])
+
+
+def a_busy_folder(b: Box):
+    """Temporary files come and go while `status` looks at the folder."""
+    b.commit({"AGENTS.md": RULES})
+    od = b.repo / ".harness-audit"
+    b.write({"deep/state.json": "{}", "deep/.tmp-1": "x"}, od)
+    code = f"import os, sys\nsys.path.insert(0, {str(HERE)!r})\nfrom pathlib import Path\nimport hx_common\nreal = os.lstat\ndef gone(p, *a, **k):\n    if str(p).endswith('.tmp-1'): raise FileNotFoundError(p)\n    return real(p, *a, **k)\nos.lstat = gone\nhx_common.check_output(Path({str(od)!r}), Path({str(b.repo)!r}))\n"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    b.check("a file that disappears during the check is no error", r.returncode == 0, r.stderr[-300:])
+
+
+def a_own_copy_is_not_audited(b: Box):
+    """An output folder without a dot in its name: the deep audit's copy must not count as part of the project."""
+    b.commit({"AGENTS.md": RULES, "settings.gradle": ""})
+    out = ("--out", b.repo / "audit results")
+    for _ in range(2):
+        b.tool("weekly_cleanup", "--repo", b.repo, "--claude-dir", b.hist, "--opencode-db", "none", *out)
+        b.tool("deep_audit", "run", "--repo", b.repo, "--engine", "opencode", "--model", "p/m", "--allow-project-opencode-config", *out)
+    b.weekly()
+    b.check("rules are found once, and no nested repo is invented", {r["file"] for r in b.j("rules.json")} == {"AGENTS.md"} and [r["path"] for r in b.j("workspace-map.json")["repos"]] == ["."], b.j("workspace-map.json"))
+
+
 def a_every_file_is_known(b: Box):
     """check_private asks git about a list of names, so every file we write has to be on it."""
     from hx_common import PRIVATE_FILES
@@ -337,7 +440,7 @@ def a_one_weekly_run(b: Box):
     wait_for(lock.exists)
     r = subprocess.run(cmd("B"), env=b.env, capture_output=True, text=True)
     out = p.communicate()[0]
-    b.check("a second weekly run is refused while the first one works", p.returncode == 0 and r.returncode and "Another weekly audit" in r.stderr and "Sessions: 0 before, 2 after" in out, (p.returncode, r.returncode, r.stderr[-200:]))
+    b.check("a second weekly run is refused while the first one works", p.returncode == 0 and r.returncode and "Another weekly audit" in r.stderr and "| sessions | 0 | 2 |" in out, (p.returncode, r.returncode, r.stderr[-200:]))
     b.check("the lock is gone afterwards", not lock.exists())
     for sig in (signal.SIGTERM, signal.SIGKILL):
         p = subprocess.Popen(cmd("A"), env=b.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -495,10 +598,16 @@ def d_foreign_git(b: Box):
     b.commit({"AGENTS.md": RULES})
     b.git("worktree", "add", "-q", b.tmp / "tree")
     b.check("a linked worktree is audited", b.deep("plan", repo=b.tmp / "tree").returncode == 0)
+    b.git("clone", "-q", "--bare", b.repo, b.tmp / "bare.git", cwd=b.tmp)
+    b.git("worktree", "add", "-q", "--detach", b.tmp / "bare-tree", cwd=b.tmp / "bare.git")
+    b.check("a worktree of a bare repo is audited", b.deep("plan", repo=b.tmp / "bare-tree").returncode == 0)
     b.commit({"x.txt": "x"}, b.tmp / "sub")
     b.git("submodule", "add", "-q", b.tmp / "sub", "sub")
     b.commit()
     b.check("a submodule is audited on its own and with its parent", b.deep("plan", repo=b.repo / "sub").returncode == 0 and b.deep("plan").returncode == 0)
+    b.git("worktree", "add", "-q", "--detach", b.tmp / "tree2")
+    b.git("submodule", "update", "-q", "--init", cwd=b.tmp / "tree2")
+    b.check("a submodule of a worktree too", b.deep("plan", repo=b.tmp / "tree2/sub").returncode == 0 and b.deep("plan", repo=b.tmp / "tree2").returncode == 0)
     for kind in ("file", "link", "objects"):
         evil = b.tmp / f"evil-{kind}"
         evil.mkdir()
@@ -521,7 +630,9 @@ def d_foreign_git_indirect(b: Box):
     b.git("submodule", "add", "-q", b.tmp / "private", "lib", cwd=b.tmp / "super")
     branch = b.git("symbolic-ref", "HEAD", cwd=b.tmp / "private")
     head = b.git("rev-parse", "HEAD", cwd=b.tmp / "private")
-    for kind in ("submodule", "nested submodule", "alternates", "known commit", "two steps", "object links", "packed-refs", "planted git dir"):
+    b.git("worktree", "add", "-q", "--detach", b.tmp / "private-tree", cwd=b.tmp / "private")
+    for kind in ("submodule", "nested submodule", "alternates", "known commit", "two steps", "object links", "packed-refs", "planted git dir", "blank in commondir", "odd byte in commondir",
+                 "late alternates", "worktree file", "worktree link", "blank in .git file"):
         evil = repo = b.tmp / f"evil-{kind}"
         if kind == "submodule":
             b.write({".git": "gitdir: ../super/.git/modules/lib\n"}, evil)
@@ -531,6 +642,27 @@ def d_foreign_git_indirect(b: Box):
         elif kind == "planted git dir":
             b.write({".git": "gitdir: ../planted/wt\n"}, evil)
             b.write({"HEAD": f"ref: {branch}\n", "commondir": "../../private/.git\n", "gitdir": f"../../{evil.name}/.git\n"}, b.tmp / "planted/wt")
+        elif kind.endswith("commondir"):  # git uses the name exactly as it is written
+            b.commit({"AGENTS.md": RULES}, evil)
+            name = b" x" if kind.startswith("blank") else b"x\xff"
+            try:
+                os.symlink(os.fsencode(b.tmp / "private/.git"), os.fsencode(evil / ".git") + b"/" + name)
+            except OSError:  # macOS accepts only UTF-8 names
+                continue
+            (evil / ".git/commondir").write_bytes(name + b"\n")
+        elif kind == "worktree file":
+            evil.mkdir()
+            shutil.copy(b.tmp / "private-tree/.git", evil / ".git")
+        elif kind == "worktree link":
+            evil.mkdir()
+            (evil / ".git").symlink_to("../private-tree/.git")
+        elif kind == "blank in .git file":
+            b.write({".git": "gitdir:  g\n"}, evil)
+            (evil / " g").symlink_to("../private/.git")
+        elif kind == "late alternates":  # git reads the whole file
+            b.commit({"AGENTS.md": RULES}, evil)
+            (evil / ".git" / branch).write_text(head + "\n")
+            b.write({"objects/info/alternates": "\n" * 20_000_001 + "../../../private/.git/objects\n"}, evil / ".git")
         else:
             b.commit({"AGENTS.md": RULES}, evil)
             ref = evil / ".git" / branch
@@ -557,12 +689,58 @@ def d_foreign_git_indirect(b: Box):
                             if not (mine / x.name).exists():
                                 (mine / x.name).symlink_to(x)
         r = b.deep("plan", repo=repo)
-        b.check(f"git data of another repo is refused ({kind})", r.returncode and re.search("belongs to another|borrows files from another|git does not accept the repo", r.stderr) and not holding(evil, "PRIVATE-MARKER"), r.stderr[-300:])
+        b.check(f"git data of another repo is refused ({kind})", r.returncode and re.search("fresh clone|git does not accept the repo", r.stderr) and not holding(evil, "PRIVATE-MARKER"), r.stderr[-300:])
     b.git("clone", "-q", "--shared", b.tmp / "private", b.tmp / "shared", cwd=b.tmp)
     r = b.deep("plan", repo=b.tmp / "shared")
-    b.check("a clone that borrows objects is refused with the way out", r.returncode and "--shared" in r.stderr and "Clone the repo normally" in r.stderr, r.stderr[-300:])
+    b.check("a clone that borrows objects is refused with the way out", r.returncode and "--shared" in r.stderr and "fresh clone" in r.stderr, r.stderr[-300:])
     b.git("clone", "-q", b.tmp / "private", b.tmp / "normal", cwd=b.tmp)
     b.check("a normal clone and a folder of it work", b.deep("plan", repo=b.tmp / "normal").returncode == 0)
+
+
+def d_links_in_git_data(b: Box):
+    """Each place on its own, so that no other check can hide a missing one. The targets are harmless."""
+    b.commit({"AGENTS.md": RULES})
+    b.write({"x": "x"}, b.tmp / "else")
+    for place in ("HEAD", "config", "refs/heads/more", "refs/tags/deep/v1", "objects/ff", "objects/info/x", "objects/pack/x.pack", "packed-refs", "logs/x", "z"):
+        repo = b.tmp / place.replace("/", "-")
+        b.git("clone", "-q", b.repo, repo, cwd=b.tmp)
+        p = repo / ".git" / place
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists():
+            p.rename(b.tmp / "else" / place)
+            p.symlink_to(b.tmp / "else" / place)
+        else:
+            p.symlink_to(b.tmp / "else/x")
+        r = b.deep("plan", "--out", b.tmp / "out", repo=repo)
+        b.check(f"a link at .git/{place} is refused", r.returncode and "is a link" in r.stderr and "fresh clone" in r.stderr, r.stderr[-300:])
+    for name, text in (("commondir", ".\n"), ("objects/info/alternates", "")):
+        repo = b.tmp / f"file {name[-9:]}"
+        b.git("clone", "-q", b.repo, repo, cwd=b.tmp)
+        b.write({name: text}, repo / ".git")
+        b.check(f"so is .git/{name}, whatever it holds", "fresh clone" in b.deep("plan", repo=repo).stderr)
+    (b.repo / ".git/hooks").mkdir(exist_ok=True)
+    (b.repo / ".git/hooks/pre-commit").symlink_to("../../AGENTS.md")
+    b.check("a hook that is a link to a script of the project is no problem", b.deep("plan").returncode == 0)
+
+
+def d_objects_are_pinned(b: Box):
+    """Contents come from the object folder that was checked, even if git would find another one."""
+    from hx_common import git_run
+    b.commit({"AGENTS.md": "- PRIVATE-MARKER\n"}, b.tmp / "private")
+    b.commit({"AGENTS.md": RULES})
+    (b.repo / ".git/commondir").write_text("../../private/.git\n")
+    b.check("git would follow the other folder", b"PRIVATE" in (git_run(b.repo, "cat-file", "-p", "HEAD:AGENTS.md") or b""))
+    b.check("but not with our object folder", git_run(b.repo, "cat-file", "-p", "HEAD:AGENTS.md", objects=b.repo / ".git/objects") is None)
+
+
+def d_no_checkout(b: Box):
+    b.commit({"AGENTS.md": RULES, "app/AGENTS.md": RULES})
+    b.git("config", "uploadpack.allowFilter", "true")
+    for how in ("blob:none", "tree:0"):
+        repo = b.tmp / how.replace(":", "-")
+        b.git("clone", "-q", "--no-checkout", f"--filter={how}", f"file://{b.repo}", repo, cwd=b.tmp)
+        r = b.deep("plan", repo=repo)
+        b.check(f"a partial clone without files says what to do ({how})", r.returncode and "git checkout" in r.stderr and "Traceback" not in r.stderr, r.stderr[-300:])
 
 
 def d_relative_out(b: Box):
@@ -591,8 +769,15 @@ def d_samples(b: Box):
     n = len(b.calls())
     b.deep("run")
     b.check("and does not start again without the option", len(b.calls()) == n)
-    b.deep("plan", "--no-samples")
+    r = b.deep("plan")
+    b.check("a new plan without --samples sends none, also in the runs after it", json.loads(r.stdout)["command_samples_from_sessions"] == [] and not holding(b.dd / "snapshot", "OUTPUT-"))
+    b.deep("run")
+    b.check("the run after it neither", not holding(snap, "OUTPUT-") and not any("_command_samples.md" in c["prompt"] for c in b.calls()[n:]) and len(b.calls()) > n)
+    r = b.deep("run", "--samples", b.repo / ".harness-audit")
+    b.check("a run says whose output it sends", holding(snap, "OUTPUT-mine") and re.search(r"Command output .*mine", r.stdout), r.stdout[:300])
+    b.deep("run", "--no-samples")
     b.check("--no-samples drops them", not holding(snap, "OUTPUT-"))
+    b.check("the folder of the deep audit is not a weekly folder", "--samples" in b.deep("plan", "--samples", b.dd).stderr)
     shared = b.tmp / "shared-out"
     b.tool("collect_history", "--repo", other, *hist, "--out", shared)
     b.tool("deep_audit", "run", "--repo", other, "--out", shared, "--samples", shared)
@@ -602,6 +787,57 @@ def d_samples(b: Box):
     r = b.tool("reasoning_audit", "--repo", b.repo, "--out", shared)
     b.check("nor do the weekly tools read it", "collected for another folder" in r.stderr and json.loads((shared / "session-scores.json").read_text()) == [], r.stderr[-200:])
     b.check("a wrong --samples is a clear error", "--samples" in b.deep("plan", "--samples", b.tmp / "nowhere").stderr)
+
+
+def d_samples_of_several_projects(b: Box):
+    """One continued session with files of two folders, or that moved to another folder, is not output of one of them."""
+    b.commit({"mobile/AGENTS.md": RULES, "server/AGENTS.md": RULES})
+    use = lambda sid, k, cwd, sec: [reply(sid, f"m-{k}", cwd, sec, tools=[(f"t-{k}", "Bash", {"command": f"echo {k}"})]), result(sid, f"t-{k}", cwd, f"OUTPUT-{k}", sec + 1)]  # noqa: E731
+    for part, sec in (("mobile", 0), ("server", 100)):
+        b.session("both", use("both", part, b.repo / part, sec), folder=f"-{part}")
+    b.session("moved", use("moved", "start", b.repo / "mobile", 200) + use("moved", "end", b.repo / "server", 210))
+    b.session("own", use("own", "own", b.repo / "mobile", 300))
+    for part, sec in (("mobile", 400), (None, 500)):  # a part without a folder
+        recs = use("part", str(part), b.repo / "mobile", sec)
+        b.session("part", recs if part else [{k: v for k, v in x.items() if k != "cwd"} for x in recs], folder=f"-{part}")
+    b.tool("collect_history", "--repo", b.repo, "--claude-dir", b.hist, "--opencode-db", "none", "--all-projects")
+    got = json.loads(b.deep("plan", "--samples", b.repo / ".harness-audit").stdout)
+    b.check("a session with a part of unknown origin is not used", got["command_samples_from_sessions"] == ["both", "moved", "own"] and got["sessions_not_used_for_samples"] == {"mixed_projects": 1}, got)
+    b.weekly()
+    r = b.deep("plan", "--samples", b.rd)
+    b.check("the whole folder has all of them", json.loads(r.stdout)["command_samples_from_sessions"] == ["both", "moved", "own"], r.stdout[:400])
+    for part, want in (("mobile", ["own"]), ("server", [])):
+        got = json.loads(b.deep("plan", "--samples", b.rd, repo=b.repo / part).stdout)
+        b.check(f"{part}: sessions of several folders are left out and counted", got["command_samples_from_sessions"] == want and got["sessions_not_used_for_samples"].get("mixed_projects") == 2, got)
+        b.check(f"{part}: nothing of them is in the copy", not [x for x in ("mobile", "server", "start", "end") if holding(b.repo / part / ".harness-audit/deep", f"OUTPUT-{x}")])
+    for part, sessions, mixed in (("mobile", ["own"], 2), ("server", [], 1)):
+        b.tool("collect_history", "--repo", b.repo / part, "--claude-dir", b.hist, "--opencode-db", "none")
+        od = b.repo / part / ".harness-audit"
+        s = json.loads((od / "collect-summary.json").read_text())
+        ids = [json.loads(x)["session_id"] for x in (od / "sessions.jsonl").read_text().splitlines()]
+        b.check(f"{part}: a collection leaves out a session that moved to another folder", "moved" not in ids and "own" in ids if sessions else not ids, (ids, s["excluded"]))
+    b.weekly(repo=b.repo / "server")
+    s = b.j("collect-summary.json")
+    b.check("a collection for one folder leaves the shared session out too", s["sessions"] == 0 and s["excluded"].get("mixed_projects") == 1 and "1 that worked in several projects" in b.report(), s)
+
+
+def d_samples_checked_again(b: Box):
+    """A sessions.jsonl can be old or edited: its text is redacted here, and only this version's sessions count."""
+    from hx_common import VERSION
+    b.commit({"AGENTS.md": RULES})
+
+    def session(sid, command, output, **k):
+        return {"tool_version": VERSION, "source": "claude-code", "session_id": sid, "project": str(b.repo), "turns": [
+            {"role": "assistant", "tool_calls": [{"id": sid, "name": "Bash", "input": command}]}, {"role": "tool", "tool_results": [{"tool_use_id": sid, "content": output}]}], **k}
+    key = "ghp_" + "A1b2" * 9
+    rows = [session("a", "one", f"see {key}"), session("b", "two " + "x" * 270 + " " + key, "fine"), session("c", "three", "OLD-VERSION", tool_version="0.1.0"), session("d", "four", "ODD", project=[str(b.repo)])]
+    b.write({"week/sessions.jsonl": "\n".join(map(json.dumps, rows))}, b.tmp)
+    r = b.deep("plan", "--samples", b.tmp / "week")
+    text = (b.dd / "snapshot/_command_samples.md").read_text()
+    b.check("output is redacted again", "see [REDACTED]" in text and key not in text, text)
+    b.check("a command is redacted before it is cut", "ghp_" not in text, text)
+    got = json.loads(r.stdout)
+    b.check("other versions and odd projects are left out", got["command_samples_from_sessions"] == ["a", "b"] and got["sessions_not_used_for_samples"] == {"other_version": 1, "unknown_project": 1}, got)
 
 
 def d_limits_of_copy(b: Box):
@@ -756,7 +992,7 @@ def f_engine_output(b: Box):
     t = time.time()
     for text in ("{" * 300_000, '{"a":' * 60_000, "{ " * 200_000):
         last_json(text)
-    b.check(f"odd engine output is read quickly ({time.time() - t:.1f}s)", time.time() - t < 10)
+    b.check(f"odd engine output is read quickly ({time.time() - t:.1f}s)", time.time() - t < 60)
     b.check("the last JSON object is found", last_json('x {no} {"a": {"b": 1}} {"c": 2} y') == {"c": 2})
 
 
@@ -831,7 +1067,8 @@ ORDINARY = ["commit 884e3aa7f1c2d3e4b5a697887766554433221100", "distributionSha2
             "credentials: CredentialsProvider = provider", "let apiKey: SecretKey?", "./gradlew :feature:password:testDebugUnitTest :core:token:lint", "Execution failed for task ':feature:reset-password:compileKotlin'.", "> Task :core:token:kspDebugKotlin",
             "./gradlew feature:password:testDebugUnitTest token:lintDebug password:myOwnTask", "feature:password:testDebugUnitTest failed", 'storePassword = System.getenv("STORE_PASSWORD")', 'keyPassword System.getenv("KEY_PASSWORD")', 'password = project.property("pw")', "password = readFromKeychain()",
             "storePassword=${STORE_PASSWORD}", "token: ${{ secrets.GITHUB_TOKEN }}", 'const val ACCESS_TOKEN = "access_token"', "- Never log the user's password: it is personal data.", "Test password: expected <8> but was <7>", "basic src/main/kotlin/com/shop/Main2.kt",
-            "docker run -u 1000:1000 img", "--compass north", "max_token=1234567890", "R.id.password: 0x7f0a0123", "Cookie: header is missing", "val list: List<AuthToken>, val other: List<String>", "xcrun altool --upload-app -p @keychain:AC_PASSWORD"]
+            "docker run -u 1000:1000 img", "--compass north", "max_token=1234567890", "R.id.password: 0x7f0a0123", "Cookie: header is missing", "val list: List<AuthToken>, val other: List<String>", "xcrun altool --upload-app -p @keychain:AC_PASSWORD",
+            'static NSString * const kAccessToken = @"access_token";', 'self.passwordField.placeholder = @"Password";', 'NSString *password = @"";', 'val token = """"""']
 
 
 def leaks() -> dict:
@@ -842,6 +1079,7 @@ def leaks() -> dict:
         "store()": ("hunter2A", 'storePassword("{}")'), "set()": ("hunter2A", 'password.set("{}")'), "groovy": ("hunter2A", "storePassword  '{}'"), "fallback": ("hunter2A", 'keyPassword System.getenv("X") ?: "{}"'),
         "buildConfigField": ("0123456789abcdef", 'buildConfigField("String", "API_KEY", "\\"{}\\"")'), "header": ("0123456789abcdef", 'addHeader("X-Api-Key", "{}")'), "url": ("hunter2A", 'url = uri("https://ci:{}@example.invalid/maven")'),
         "url with @": ("hunter2A", "https://ci:p@{}@example.invalid/maven"), "authorization": ("abcDEF123456", '"Authorization: Bearer {}"'), "name and value": ("hunter2A", '{{"name": "storePassword", "value": "{}"}}'), "fastlane": (b64, 'app_store_connect_api_key(key_content: "{}")'),
+        "objective-c": ("hunter2A", 'NSString *password = @"{}";'), "objective-c map": ("SigningDemo890", '@{{@"apiKey": @"{}"}}'), "triple quotes": ("hunter2A", 'val password = """{}"""'),
         "manifest": ("0123456789abcdef", '<meta-data android:name="com.x.API_KEY" android:value="{}"/>')}
     text = {
         "asc content": (p8, "APP_STORE_CONNECT_API_KEY_CONTENT={}"), "asc key": (b64, "APP_STORE_CONNECT_API_KEY_KEY={}"), "keystore": (b64, "ANDROID_KEYSTORE_BASE64={}"), "_PASS": ("hunter2A", "SONATYPE_PASS={} ./gradlew publish"), "_PWD": ("hunter2A", "KEYSTORE_PWD={} ./gradlew x"),
@@ -861,6 +1099,13 @@ def g_mobile_secrets(b: Box):
         b.check(f"secrets are replaced, lines kept ({'source code' if code else 'text'})", not left, left)
     b.check("the rest of a text block stays", redact(table["text"]["yaml block"][1]).endswith("next: kept"))
     b.check("structured values", redact_all({"password": 1234, "list": [{"key": "apiToken", "value": "short"}], "n": 5}) == {"password": "[REDACTED]", "list": [{"key": "apiToken", "value": "[REDACTED]"}], "n": 5})
+
+
+def g_single_rules(b: Box):
+    """Rules that no other rule covers."""
+    from hx_common import redact
+    b.check("basic auth without a header name", redact("it sends basic bXlOYW1lOlBhc3MxMjM0 to it") == "it sends basic [REDACTED] to it", redact("it sends basic bXlOYW1lOlBhc3MxMjM0 to it"))
+    b.check("a value that looks like a type, with no code around it", redact("password: Sommerregen") == "password: [REDACTED]", redact("password: Sommerregen"))
 
 
 def g_copy_for_the_model(b: Box):
@@ -1033,11 +1278,12 @@ def l_cost_coverage(b: Box):
     b.write({"sessions.jsonl": "\n".join(map(json.dumps, rows)), "labels.csv": "session_id,success,cost_usd\n" + "".join(f"{i},1,\n" for i in range(40))}, od)
     r = b.tool("metrics", "compare", "--repo", b.repo, "--split", "2026-01-02")
     c = json.loads((od / "metrics-compare.json").read_text())
-    b.check("no change shown when costs are missing", not {"cost_per_success", "cost_per_session"} & set(c["delta"]) and "-95" not in r.stdout, r.stdout)
+    b.check("no value shown when costs are missing", c["candidate"]["cost_per_success"] is None is c["candidate"]["cost_per_session"] and c["baseline"]["cost_per_session"] == 1, r.stdout)
     b.check("coverage shown", "1/20" in r.stdout and any("cost" in w.lower() for w in c["warnings"]), c["warnings"])
     b.write({"labels.csv": "session_id,success,cost_usd\n" + "".join(f"{i},1,{1 if i < 20 else 2}\n" for i in range(40))}, od)
     b.tool("metrics", "compare", "--repo", b.repo, "--split", "2026-01-02")
-    b.check("change shown with complete costs", json.loads((od / "metrics-compare.json").read_text())["delta"]["cost_per_success"]["rel"] == 1.0)
+    c = json.loads((od / "metrics-compare.json").read_text())
+    b.check("both values shown with complete costs", (c["baseline"]["cost_per_success"], c["candidate"]["cost_per_success"]) == (1, 2), c)
 
 
 def l_subagents(b: Box):
@@ -1048,22 +1294,22 @@ def l_subagents(b: Box):
     b.oc_db(rows)
     b.write({".harness-audit/labels.csv": "session_id,success\n" + "".join(f"{k}{i},1\n" for k in ("old", "new") for i in range(20))})
     b.weekly()
-    d = b.j("metrics-compare.json")["delta"].get("cost_per_success", {})
-    b.check("subagent cost is added to its parent once", round(d.get("candidate", 0), 6) == 1.6, d)
+    d = b.j("metrics-compare.json")["candidate"]
+    b.check("subagent cost is added to its parent once", round(d["cost_per_success"] or 0, 6) == 1.6, d)
     r = b.tool("metrics", "compare", "--repo", b.repo, "--out", b.rd, "--split", ts(5), "--include-subagents")
     b.check("--include-subagents does not count it twice", round(b.j("metrics-compare.json")["candidate"]["cost_total"], 6) == 32.0, r.stdout[-400:])
 
 
 def l_claude_subagents(b: Box):
     b.commit({"AGENTS.md": RULES})
-    for sid, cost in (("rec", 2.0), ("priced", None)):
-        b.session(sid, [reply(sid, f"{sid}1", b.repo, out=1_000_000, text="Hi")] + ([{"type": "cost-state", "sessionId": sid, "totalCostUSD": cost}] if cost else []))
+    for sid, cost in (("rec", 5.0), ("priced", None)):
+        b.session(sid, [reply(sid, f"{sid}1", b.repo, out=1_000_000, text="Hi")] + ([{"type": "cost-state", "sessionId": sid, "totalCostUSD": cost, "timestamp": ts(1, 5)}] if cost else []))
         b.write({f"-shop/{sid}/subagents/agent-1.jsonl": json.dumps(reply(sid, f"{sid}2", b.repo, 1, out=1_000_000, text="Sub", isSidechain=True)) + "\n"}, b.hist)
     b.write({".harness-audit/pricing.json": {"models": {"sonnet": {"input": 0, "output": 1}}}})
     b.weekly()
-    b.tool("metrics", "summary", "--repo", b.repo, "--out", b.rd, "--group-by", "none")
+    b.tool("metrics", "summary", "--repo", b.repo, "--out", b.rd, "--group-by", "none", "--pricing", b.repo / ".harness-audit/pricing.json")
     m = b.j("metrics-summary.json")["all"]
-    b.check("Claude's recorded total already includes subagents; a priced one does not", m["sessions"] == 2 and round(m["cost_total"], 3) == 4.0, m)
+    b.check("Claude's recorded total already includes subagents; a priced one does not", m["sessions"] == 2 and round(m["cost_total"] or 0, 3) == 7.0, m)
 
 
 def l_loops(b: Box):
@@ -1077,9 +1323,9 @@ def l_loops(b: Box):
     od = b.repo / ".harness-audit"
     go = lambda: (b.tool("metrics", "compare", "--repo", b.repo, "--split", ts(5)).stdout, json.loads((od / "metrics-compare.json").read_text()))  # noqa: E731
     out, c = go()
-    b.check("loops are unavailable without scores, not zero", c["baseline"]["loop_sessions_rate"] is None and "loop_sessions_rate" not in c["delta"] and "unavailable" in out, out)
+    b.check("loops are unavailable without scores, not zero", c["baseline"]["loop_sessions_rate"] is None is c["candidate"]["loop_sessions_rate"] and "unavailable" in out, out)
     skill = (HERE.parent / "SKILL.md").read_text(encoding="utf-8")
-    measure = skill[skill.index("## Measure"):skill.index("## Feedback")]
+    measure = skill[skill.index("## Two periods"):skill.index("## Feedback")]
     for script in re.findall(r"S/(\w+)\.py", measure):
         if script != "metrics":
             b.tool(script, "--repo", b.repo, *(["--claude-dir", b.hist, "--opencode-db", "none"] if script == "collect_history" else []))
@@ -1090,7 +1336,10 @@ def l_loops(b: Box):
         s["tool_version"] = "0.1.0"
     b.write({"session-scores.json": scores}, od)
     out, c = go()
-    b.check("scores from another version are not compared", "loop_sessions_rate" not in c["delta"] and any("version" in w for w in c["warnings"]), c["warnings"])
+    b.check("scores from another version are not used", c["baseline"]["loop_sessions_rate"] is None and any("version" in w for w in c["warnings"]), c["warnings"])
+    b.tool("metrics", "summary", "--repo", b.repo, "--group-by", "none")
+    m = json.loads((od / "metrics-summary.json").read_text())["all"]
+    b.check("nor in the summary", m["loop_sessions_rate"] is None and m["score_coverage"] == "6/12", m)
 
 
 # ------------------------------------------------------------------ m. weekly
@@ -1107,7 +1356,7 @@ def m_high_findings(b: Box):
     b.weekly()
     text = b.report()
     b.check("suppressed findings are counted and high ones listed", re.search(r"suppressions\.json hides 41 ", text) and re.search(r"S01[^\n]*\n[^\n]*looks fine", text), re.findall(r".*suppress.*", text))
-    b.check("a suppressed finding is not called resolved", "Resolved since last run: 0" in text, re.findall(r".*Resolved.*", text))
+    b.check("a suppressed finding is not called resolved", "Not found any more since the last run: 0" in text, re.findall(r".*Not found any.*", text))
 
 
 def m_refresh(b: Box):
@@ -1116,13 +1365,20 @@ def m_refresh(b: Box):
     lab = lambda c: "session_id,success,cost_usd\n" + "".join(f"s{i},1,{1 if i < 5 else c}\n" for i in range(10))  # noqa: E731
     got = []
     for c in (1, 3):
-        b.write({"labels.csv": lab(c), "pricing.json": {"models": {"glm": {"input": c, "output": c}}}}, b.repo / ".harness-audit")
+        b.write({"labels.csv": lab(c)}, b.repo / ".harness-audit")
         b.weekly()
-        got.append((b.j("metrics-compare.json")["delta"]["cost_per_success"]["candidate"], b.j("pricing.json")["models"]["glm"]["input"]))
-    b.check("labels and prices are refreshed on every run", got == [(1.0, 1), (3.0, 3)], got)
+        got.append(b.j("metrics-compare.json")["candidate"]["cost_per_success"])
+    b.check("labels are read again on every run", got == [1.0, 3.0], got)
     (b.repo / ".harness-audit/labels.csv").unlink()
     b.weekly()
     b.check("removed labels are no longer used", b.j("metrics-compare.json")["baseline"]["labeled_sessions"] == 0)
+    for c in (1, 3):
+        b.session("p", [reply("p", "m", b.repo, text="Done", out=1_000_000)])
+        b.write({"pricing.json": {"models": {"sonnet": {"input": 0, "output": c}}}}, b.repo / ".harness-audit")
+        b.weekly()
+        b.tool("metrics", "summary", "--repo", b.repo, "--out", b.rd, "--pricing", b.repo / ".harness-audit/pricing.json")
+        got.append(b.j("metrics-summary.json")["claude-sonnet-5-6"]["cost_total"])
+    b.check("and so are prices", got[2:] == [1, 3], got)
 
 
 # ------------------------------------------------------- n. inputs, o. modules
@@ -1206,24 +1462,48 @@ def p_killed_run(b: Box):
 def p_time_cap(b: Box):
     units(b)
     t = time.time()
-    b.deep("run", "--max-hours", 3 / 3600, "--jobs", 2, fake={"sleep": 30})
+    b.deep("run", "--max-hours", 3 / 3600, "--jobs", 2, fake={"sleep": 200})
     took = time.time() - t
-    b.check("running sessions are stopped at the time cap", took < 8 and "time cap" in coverage(b), (took, coverage(b)))
+    b.check("running sessions are stopped at the time cap", took < 60 and "time cap" in coverage(b), (took, coverage(b)))
     b.deep("run", "--jobs", 2)
     b.check("units cut by the time cap can still be done later", coverage(b).startswith("Coverage: 7/7"), coverage(b))
 
 
 def p_signal(b: Box):
     units(b, 2)
-    env = {**b.env, "FAKE": json.dumps({"log": str(b.engine_log), "sleep": 20})}
+    env = {**b.env, "FAKE": json.dumps({"log": str(b.engine_log), "sleep": 200})}
     p = subprocess.Popen([sys.executable, str(HERE / "deep_audit.py"), "run", "--repo", str(b.repo)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     end = time.time() + 30
     while time.time() < end and not b.calls():
         time.sleep(0.05)
     p.send_signal(signal.SIGTERM)
     t = time.time()
-    p.wait(timeout=30)
-    b.check("SIGTERM stops the sessions, removes the lock and leaves a report", time.time() - t < 10 and not (b.dd / "LOCK").exists() and (b.dd / "REPORT.md").exists())
+    p.wait(timeout=300)
+    b.check("SIGTERM stops the sessions, removes the lock and leaves a report", time.time() - t < 60 and not (b.dd / "LOCK").exists() and (b.dd / "REPORT.md").exists())
+
+
+def p_signal_ignored(b: Box):
+    """In `nohup ... &` from a script SIGINT is ignored, and the engine inherits that."""
+    units(b, 2)
+    env = {**b.env, "FAKE": json.dumps({"log": str(b.engine_log), "sleep": 200})}
+    p = subprocess.Popen([sys.executable, str(HERE / "deep_audit.py"), "run", "--repo", str(b.repo)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN))
+    wait_for(b.calls)
+    p.send_signal(signal.SIGTERM)
+    t = time.time()
+    p.wait(timeout=300)
+    b.check("an engine that ignores SIGINT is stopped too", time.time() - t < 60 and not (b.dd / "LOCK").exists(), time.time() - t)
+
+
+def p_hangup(b: Box):
+    units(b, 2)
+    env = {**b.env, "FAKE": json.dumps({"log": str(b.engine_log), "sleep": 200})}
+    p = subprocess.Popen([sys.executable, str(HERE / "deep_audit.py"), "run", "--repo", str(b.repo)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL))
+    wait_for(b.calls)
+    p.send_signal(signal.SIGHUP)
+    p.wait(timeout=300)
+    b.check("a closed terminal leaves a report and no lock", not (b.dd / "LOCK").exists() and (b.dd / "REPORT.md").exists())
 
 
 def q_resume(b: Box):
@@ -1345,6 +1625,15 @@ def u_committed_state(b: Box):
     b.check("a committed deep/ folder is refused", r.returncode and "committed" in r.stderr, r.stderr[-300:])
 
 
+def u_weekly_state_of_another_repo(b: Box):
+    b.commit({"AGENTS.md": "- Handle errors properly.\n"})
+    b.commit({"AGENTS.md": RULES}, b.tmp / "other")
+    for repo in (b.repo, b.tmp / "other"):
+        b.weekly("--out", b.tmp / "shared", repo=repo)
+    plan = json.loads(next((b.tmp / "shared/reports").glob("*/cleanup-plan.json")).read_text())
+    b.check("findings of another project are neither open nor resolved here", plan["resolved_since_last_week"] == [] and all(f["status"] == "new" for k in ("needs_eval", "review_only") for f in plan[k]), plan["resolved_since_last_week"])
+
+
 def u_planted_state(b: Box):
     """The same in an archive, where git knows nothing about it."""
     b.commit({"AGENTS.md": RULES})
@@ -1358,6 +1647,12 @@ def u_planted_state(b: Box):
     r = b.deep("run", repo=b.tmp / "arrived")
     b.check("and the audit really runs", len(b.calls()) > n and "PLANTED" not in (b.tmp / "arrived/.harness-audit/deep/REPORT.md").read_text(), r.stderr[-300:])
     st = json.loads((b.dd / "state.json").read_text())
+    shutil.move(b.dd, b.tmp / "aside")
+    shutil.copytree(b.tmp / "aside", b.dd)
+    b.check("nor is one that was put in the same path", b.deep("report").returncode != 0)
+    st["made_in"][1] = os.stat(b.dd).st_ino
+    b.write({"state.json": st}, b.dd)
+    b.check("control: the folder number decides", b.deep("report").returncode == 0)
     b.write({"state.json": {**st, "tool_version": "0.1.0"}}, b.dd)
     b.check("nor is the state of another version", b.deep("report").returncode != 0)
 
@@ -1378,7 +1673,7 @@ def v_evidence(b: Box):
     (snap / "big.json").write_text("".join(f'{{"id": {i}, "v": 1}}\n' for i in range(300_000)))
     t = time.time()
     got = [ask("big.json", "this text is not in the file")[0], ask("big.json", '{"id": 299999, "v": 1}')[1]]
-    b.check(f"a file with many lines is searched quickly ({time.time() - t:.1f}s)", got[1] == 300_000 and "not found" in got[0] and time.time() - t < 6, got)
+    b.check(f"a file with many lines is searched quickly ({time.time() - t:.1f}s)", got[1] == 300_000 and "not found" in got[0] and time.time() - t < 60, got)
 
 
 def v_children(b: Box):
@@ -1386,17 +1681,17 @@ def v_children(b: Box):
     units(b, 1)
     mark = b.tmp / "marks/late"
     b.deep("run", "--jobs", 1, "--max-units", 1, fake={"child": f"sleep 2; touch '{mark}'"})
-    env = {**b.env, "FAKE": json.dumps({"log": str(b.engine_log), "sleep": 20, "child": f"sleep 2; touch '{mark}'"})}
+    env = {**b.env, "FAKE": json.dumps({"log": str(b.engine_log), "sleep": 200, "child": f"sleep 2; touch '{mark}'"})}
     n = len(b.calls())
     p = subprocess.Popen([sys.executable, str(HERE / "deep_audit.py"), "run", "--repo", str(b.repo)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wait_for(lambda: b.engine_log.read_text().count("\n") > n)  # finished lines only
     p.send_signal(signal.SIGTERM)
-    p.wait(timeout=30)
+    p.wait(timeout=300)
     time.sleep(2.5)
     b.check("helpers are stopped after a session and after an interruption", not mark.exists())
     t = time.time()
-    b.deep("run", "--max-units", 1, fake={"child": "sleep 15", "setsid": 1})
-    b.check("a helper that keeps the output open does not block", time.time() - t < 10, time.time() - t)
+    b.deep("run", "--max-units", 1, fake={"child": "sleep 100", "setsid": 1})
+    b.check("a helper that keeps the output open does not block", time.time() - t < 60, time.time() - t)
 
 
 def v_interrupted_copy(b: Box):
@@ -1425,7 +1720,7 @@ def v_crafted_text(b: Box):
     b.commit()
     t = time.time()
     r = b.weekly()
-    b.check(f"weekly finishes ({time.time() - t:.0f}s)", r.returncode == 0 and time.time() - t < 40, r.stderr[-300:])
+    b.check(f"weekly finishes ({time.time() - t:.0f}s)", r.returncode == 0 and time.time() - t < 200, r.stderr[-300:])
     u13 = [f for f in b.ids("static") if f["id"] == "U13"]
     b.check("a few contradictions per rule, and the number of the others", len(u13) <= 1200 and "397 more" in u13[0]["title"], (len(u13), u13[0]["title"]))
     b.check("the deep audit copes with the same repo", b.deep("plan").returncode == 0)

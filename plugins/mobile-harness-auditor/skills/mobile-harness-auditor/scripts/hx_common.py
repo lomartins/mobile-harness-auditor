@@ -82,23 +82,47 @@ def short_lines(text: str, n: int = 2000) -> str:
     return re.sub(r"[^\n]{%d,}" % (n + 1), lambda m: f"{m[0][: n // 2]} {m[0][-(n // 2):]}", text)
 
 
-def write_text(path: Path, text: str) -> None:
+_inputs: set = set()  # (device, inode) of the files the user named as input
+
+
+def keep(*paths) -> None:
+    """Register input files of this run. Nothing we write may replace them, whatever they are called."""
+    for p in paths:
+        if p and os.path.exists(p):
+            _inputs.add((os.stat(p).st_dev, os.stat(p).st_ino))
+
+
+def make_dir(d: Path) -> None:
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise SystemExit(f"Cannot create the output folder {d}: {e.strerror}. Choose a folder that you can write to with --out.")
+
+
+def write_text(path: Path, text: str | bytes) -> None:
     """Write through a new file and a rename: a link or hard link at `path` is replaced, never followed."""
     tmp = None
     try:
+        if _inputs and os.path.exists(path) and (os.stat(path).st_dev, os.stat(path).st_ino) in _inputs:
+            raise SystemExit(f"{path} is an input of this run, so it is not overwritten. Move it, or choose another output folder with --out.")
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
-        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
-            fh.write(text)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(text if isinstance(text, bytes) else text.encode("utf-8", "replace"))
         os.replace(tmp, path)
     except OSError as e:
         if tmp:
             Path(tmp).unlink(missing_ok=True)
-        raise SystemExit(f"Cannot write {path}: {e}")
+        raise SystemExit(f"Cannot write {path}: {e}. If the folder is read-only, choose another one with --out.")
 
 
 def append_jsonl(path: Path, record: dict) -> None:
-    write_text(path, read_text(path, None) + json.dumps(record, ensure_ascii=False) + "\n")
+    """Add a line and keep every byte that is there: the user may have edited the file."""
+    try:
+        old = path.read_bytes() if path.exists() else b""
+    except OSError as e:
+        raise SystemExit(f"Cannot read {path}, so nothing is added to it: {e}")
+    write_text(path, old + (b"" if old.endswith(b"\n") or not old else b"\n") + json.dumps(record, ensure_ascii=False).encode("utf-8", "replace") + b"\n")
 
 
 def strip_jsonc(text: str) -> str:
@@ -213,12 +237,14 @@ def read_jsonl(path: Path, skipped: dict | None = None) -> Iterator[dict]:
                 bad(unreadable=False)
 
 
-@lru_cache(maxsize=None)
+_inside = lru_cache(maxsize=None)(inside)
+
+
 def owner(project, repo: Path) -> str:
     """Whose session is it: "ok" (started in the repo), "other_project" or "unknown_project"."""
     if not isinstance(project, str) or not os.path.isabs(project):
         return "unknown_project"
-    return "ok" if inside(project, repo) else "other_project"
+    return "ok" if _inside(project, repo) else "other_project"
 
 
 def session_digest(s: dict) -> str:
@@ -264,7 +290,10 @@ def check_output(d: Path, repo: Path) -> None:
         return
     for cur, dirs, files in os.walk(d):
         for n in dirs + files:
-            mode = os.lstat(os.path.join(cur, n)).st_mode
+            try:
+                mode = os.lstat(os.path.join(cur, n)).st_mode
+            except FileNotFoundError:  # a temporary file of a running audit
+                continue
             if stat.S_ISLNK(mode) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                 _refuse(os.path.join(cur, n), "is a link" if stat.S_ISLNK(mode) else "is not a regular file")
         if os.path.basename(cur) == "deep":
@@ -276,25 +305,26 @@ _REPORTS = ("collect-summary.json", "command-families.json", "feedback.json", "g
             "static-findings.md", "workspace-findings.json", "workspace-findings.md", "workspace-map.json")
 # Files that hold text from sessions or from the repo. config.json, suppressions.json, labels.csv, pricing.json and
 # changes.jsonl are written for or by the user, who may want to commit them.
-PRIVATE_FILES = (*_REPORTS, "state.json", "LOCK", ".tmp-x", *(f"reports/2026-W01/{n}" for n in (*_REPORTS, "report.md", "cleanup-plan.json", "labels.csv", "pricing.json", ".tmp-x")),
+PRIVATE_FILES = (*_REPORTS, "state.json", "LOCK", ".tmp-x", *(f"reports/2026-W01/{n}" for n in (*_REPORTS, "report.md", "cleanup-plan.json", ".tmp-x")),
                  *(f"deep/{n}" for n in ("state.json", "previous-state.json", "findings.json", "REPORT.md", "sessions.jsonl", "running.json", "LOCK", ".tmp-x", "snapshot/AGENTS.md", "snapshot/app/build.gradle.kts")))
 
 
-def check_private(d: Path) -> None:
+def check_private(d: Path, *extra: str) -> None:
     """Stop when git could commit our reports from `d`. Git itself decides: its rules have too many sources
-    (nested files, exceptions, global excludes, files that are already tracked) to be judged from here."""
+    (nested files, exceptions, global excludes, files that are already tracked) to be judged from here.
+    `extra`: more names below `d`. A folder has to exist, because some rules are only about folders."""
     if not any(os.path.lexists(p / ".git") for p in (d, *d.parents)):
         return
     fix = "The reports hold session excerpts, so nothing was written. Choose a folder outside the repo with --out, or fix this first: "
     prefix = git(d, "rev-parse", "--show-prefix")
     if prefix is None or git(d, "rev-parse", "--is-inside-work-tree") != "true":
         raise SystemExit(f"Cannot check whether git ignores {d}: git does not accept the repo around it. {fix}run `git status` there to see why.")
-    top = PRIVATE_FILES[:len(_REPORTS) + 1]
+    top = (*PRIVATE_FILES[:len(_REPORTS) + 1], *extra)
     tracked = [p[len(prefix):] for p in git_paths(d, "ls-files", "-z", "--full-name", "--", f":(top,icase,literal){prefix.rstrip('/')}" if prefix else ":(top)")]  # icase: macOS disks
     tracked = [p for p in tracked if p.lower() in map(str.lower, top) or p.lower().startswith(("reports/", "deep/"))]
     if tracked:
         raise SystemExit(f"{d / tracked[0]} is committed in git, so it is not a result of this tool, or was added by mistake. {fix}remove it with `git rm --cached`.")
-    names = [n.replace("2026-W01", iso_week(_dt.datetime.now(_dt.timezone.utc))) for n in PRIVATE_FILES]
+    names = [n.replace("2026-W01", iso_week(_dt.datetime.now(_dt.timezone.utc))) for n in dict.fromkeys((*extra, *PRIVATE_FILES))]
     asked = "".join(f"{n}\0" for n in names).encode()
     ignored = {os.fsdecode(p) for p in (git_run(d, "check-ignore", "-z", "--stdin", data=asked) or b"").split(b"\0")}
     shown = [n for n in names if n not in ignored]
@@ -302,19 +332,16 @@ def check_private(d: Path) -> None:
         raise SystemExit(f"Git does not ignore {d / shown[0]}{f' and {len(shown) - 1} more output files' if len(shown) > 1 else ''}. {fix}make git ignore the folder, for example with a line `*` at the end of {d / '.gitignore'}.")
 
 
-def out_dir(repo: Path, explicit: str | None = None) -> Path:
+def out_dir(repo: Path, explicit: str | None = None, *extra: str) -> Path:
     """The output folder as an absolute path, made when needed. An existing .gitignore is never changed."""
     d = Path(os.path.abspath(explicit if explicit else repo / ".harness-audit"))
     check_output(d, repo)
     new = not d.exists()
-    try:
-        d.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        raise SystemExit(f"Cannot create the output folder {d}: {e}")
+    make_dir(d)
     in_repo = git_run(d, "rev-parse", "--git-dir") is not None
     if not os.path.lexists(d / ".gitignore") and (not explicit or (new and in_repo and git_run(d, "check-ignore", "-q", "x") is None)):
         write_text(d / ".gitignore", "*\n")
-    check_private(d)
+    check_private(d, *extra)
     return d
 
 
@@ -337,6 +364,10 @@ def only_one(folder: Path, what: str):
         if ours:
             raise
         raise SystemExit(f"Another {what} is using {folder} (started {read_text(lock).strip() or 'at an unknown time'}). Wait for it. If that process no longer exists, the run was killed: delete {lock} and start again.")
+    except OSError as e:
+        if ours:
+            raise
+        raise SystemExit(f"Cannot write to {folder}: {e.strerror}. Choose a folder that you can write to with --out.")
     finally:
         if ours:
             lock.unlink(missing_ok=True)
@@ -428,11 +459,16 @@ def shingles(text: str, k: int = 5) -> set[str]:
 
 
 # --------------------------------------------------------------- harness files
+def _our_copy(cur, name: str) -> bool:
+    """Is it the copy of a deep audit, in an output folder with a name of the user's choice?"""
+    return name == "snapshot" and os.path.basename(cur) == "deep" and os.path.isfile(os.path.join(cur, "state.json"))
+
+
 def walk_repo(repo: Path, max_depth: int = 8) -> Iterator[Path]:
     repo = repo.resolve()
     for root, dirs, files in os.walk(repo):
         rel_depth = len(Path(root).relative_to(repo).parts)
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (d.startswith(".") and d not in {".claude", ".opencode", ".github", ".cursor"})]
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (d.startswith(".") and d not in {".claude", ".opencode", ".github", ".cursor"}) and not _our_copy(root, d)]
         if rel_depth >= max_depth:
             dirs[:] = []
         for f in files:
@@ -493,10 +529,11 @@ _GIT_KEEP = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "G
 _FILTER_NAME_RE = re.compile(r"[\w.+-]+")
 
 
-def git_run(repo: Path, *args: str, data: bytes | None = None, timeout: int = 120, config: Iterable[str] = ()) -> bytes | None:
-    """Run a git command that only reads (or creates an empty repo). None when it fails."""
+def git_run(repo: Path, *args: str, data: bytes | None = None, timeout: int = 120, config: Iterable[str] = (), objects: Path | None = None) -> bytes | None:
+    """Run a git command that only reads (or creates an empty repo). None when it fails.
+    With `objects`, git takes contents from that folder and no other, wherever the repo's own files point to."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in _GIT_KEEP}
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="none", GIT_TERMINAL_PROMPT="0", GIT_ATTR_NOSYSTEM="1", LC_ALL="C")
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="none", GIT_TERMINAL_PROMPT="0", GIT_ATTR_NOSYSTEM="1", LC_ALL="C", **({"GIT_OBJECT_DIRECTORY": str(objects)} if objects else {}))
     cmd = ["git", "--no-pager", "-C", str(repo), *(x for c in (*_GIT_SAFE, *config) for x in ("-c", c)), *args]
     try:
         r = subprocess.run(cmd, input=data, stdin=subprocess.DEVNULL if data is None else None, capture_output=True, timeout=timeout, env=env)
@@ -538,7 +575,7 @@ def nested_repos(root: Path, max_depth: int = 3) -> list[Path]:
             continue
         if len(p.relative_to(root).parts) >= max_depth:
             dirs[:] = []
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".") and not _our_copy(cur, d)]
     return sorted(found)
 
 
