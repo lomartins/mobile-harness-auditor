@@ -840,7 +840,7 @@ def d_samples_checked_again(b: Box):
         return {"tool_version": VERSION, "source": "claude-code", "session_id": sid, "project": str(b.repo), "turns": [
             {"role": "assistant", "tool_calls": [{"id": sid, "name": "Bash", "input": command}]}, {"role": "tool", "tool_results": [{"tool_use_id": sid, "content": output}]}], **k}
     key = "ghp_" + "A1b2" * 9
-    rows = [session("a", "one", f"see {key}"), session("b", "two " + "x" * 270 + " " + key, "fine"), session("c", "three", "OLD-VERSION", tool_version="0.1.0"), session("d", "four", "ODD", project=[str(b.repo)])]
+    rows = [session("a", "one", f"see {key}"), session("b", "two " + "x" * 288 + " " + key, "fine"), session("c", "three", "OLD-VERSION", tool_version="0.1.0"), session("d", "four", "ODD", project=[str(b.repo)])]
     b.write({"week/sessions.jsonl": "\n".join(map(json.dumps, rows))}, b.tmp)
     r = b.deep("plan", "--samples", b.tmp / "week")
     text = (b.dd / "snapshot/_command_samples.md").read_text()
