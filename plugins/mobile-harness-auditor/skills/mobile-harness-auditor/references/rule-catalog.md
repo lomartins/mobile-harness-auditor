@@ -2,7 +2,7 @@
 
 Severity is the default; the report shows the actual one. "Heuristic" means expect false positives and read the source first.
 
-`safe-fix` is used only for an edit that cannot change what an agent, a model or an endpoint does. In this version that is B14. Everything else needs review, also when its severity is low.
+`safe-fix` is used only for an edit that cannot change what an agent, a model or an endpoint does. In this version that is B14, and only when the project's own `gradle.properties` sets it, once. Everything else needs review, also when its severity is low.
 
 ## Instructions (static_audit.py)
 
@@ -18,9 +18,9 @@ Severity is the default; the report shows the actual one. "Heuristic" means expe
 | U08 | No instruction file | |
 | U09 | Missing path | Heuristic: may be created later, or be a bare file name or a git branch. Git-ignored paths are not reported |
 | U10 | Missing script, target or module | |
-| U11 | AGENTS.md and CLAUDE.md repeat the same rules | A linked or importing CLAUDE.md, or one with its own rules, is not reported. Keep the Claude-only rules when you import |
-| U12 | Duplicate rule across files | Read both files: each may load for a different agent. Opposite, conditional or differently numbered rules are not duplicates |
-| U13 | Possible contradiction | Heuristic: word overlap plus opposite polarity |
+| U11 | AGENTS.md and CLAUDE.md repeat the same rules | Heuristic: most rules match, but some may exist in one file only. A linked or importing CLAUDE.md is not reported. Keep the Claude-only rules when you import |
+| U12 | Duplicate rule across files | Heuristic: word overlap. Read both files: each may load for a different agent. Rules that differ only in a "not", a condition or a number are usually skipped, but not always |
+| U13 | Possible contradiction | Heuristic: word overlap plus opposite polarity. At most three per rule |
 | U14 | Many fixed subagent roles | |
 | U15 | Many MCP servers | |
 | U16 | Thin skill description | |
@@ -90,7 +90,7 @@ Severity is the default; the report shows the actual one. "Heuristic" means expe
 | N08 | Streaming logcat | |
 | N09 | Unfiltered logcat | |
 | N10 | Raw UI dump in context | |
-| N11 | Failure text with exit code 0 | |
+| N11 | Failure text with exit code 0 | The command table lists these apart from failures by exit code |
 | N12 | Long failure without a log path | |
 | B01 | Same build many times in a session | |
 | B02 | Clean build or cache disabled | |
@@ -117,7 +117,7 @@ Severity is the default; the report shows the actual one. "Heuristic" means expe
 | B11 | Build cache off | |
 | B12 | Daemon disabled | |
 | B13 | Heap not set | |
-| B14 | Configure on demand with KMP | |
+| B14 | Configure on demand with KMP | Names the file that sets it, which can be in the user's Gradle folder |
 | B15 | Kotlin/Native cache overridden | |
 | B16 | mavenLocal() | |
 | B17 | Dynamic or snapshot version | |
