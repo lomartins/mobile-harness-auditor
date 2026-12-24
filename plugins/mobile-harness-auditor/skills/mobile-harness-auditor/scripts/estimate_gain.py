@@ -20,8 +20,8 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import load_profiles, out_dir, parse_date, read_jsonl, write_json  # noqa: E402
-from metrics import load_pricing, price_for, session_cost  # noqa: E402
+from hx_common import load_profiles, load_sessions, number, out_dir, parse_date, read_json, write_json, write_text  # noqa: E402
+from metrics import costs_with_subagents, load_pricing, price_for, session_cost  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -36,16 +36,16 @@ def main(argv=None) -> int:
     pricing = load_pricing(a.pricing or str(od / "pricing.json"))
     priors = load_profiles()["priors"]
 
-    static = json.loads((od / "static-findings.json").read_text()) if (od / "static-findings.json").exists() else {"findings": []}
-    reasoning = json.loads((od / "reasoning-findings.json").read_text()) if (od / "reasoning-findings.json").exists() else {"findings": []}
-    sessions = list(read_jsonl(od / "sessions.jsonl"))
-    scores = {x["session_id"]: x for x in json.loads((od / "session-scores.json").read_text())} if (od / "session-scores.json").exists() else {}
+    static = {"findings": [], **read_json(od / "static-findings.json", {})}
+    reasoning = {"findings": [], **read_json(od / "reasoning-findings.json", {})}
+    sessions = load_sessions(od / "sessions.jsonl")
+    scores = {x["session_id"]: x for x in read_json(od / "session-scores.json", [])}
 
     times = [parse_date(s.get("started")) for s in sessions if s.get("started")]
     times = [t for t in times if t]
     weeks = max(1.0, ((max(times) - min(times)).days + 1) / 7) if times else 1.0
     costs = {s["session_id"]: session_cost(s, pricing, {})[0] for s in sessions}
-    weekly_spend = sum(c for c in costs.values() if c) / weeks
+    weekly_spend = sum(c for c in costs_with_subagents(sessions, pricing, {})[0].values() if c) / weeks
     turns_week = sum(s.get("assistant_turns", 0) for s in sessions) / weeks
     sessions_week = len(sessions) / weeks
 
@@ -57,7 +57,7 @@ def main(argv=None) -> int:
     for m, n in mix.items():
         p = price_for(m, pricing)
         if p:
-            cr_prices += [p.get("cache_read", p.get("input", 0) * 0.1) / 1e6] * max(n, 1)
+            cr_prices += [number(p.get("cache_read", number(p.get("input")) * 0.1)) / 1e6] * max(n, 1)
     cache_read_price = sum(cr_prices) / len(cr_prices) if cr_prices else None
 
     groups = []
@@ -78,7 +78,7 @@ def main(argv=None) -> int:
             ["U01"], "high")
 
     # 2. Prompt anti-patterns: priors from Anthropic (Claude only) applied to Claude spend share.
-    claude_spend = sum(costs.get(s["session_id"]) or 0 for s in sessions if "claude" in (s.get("primary_model") or "").lower()) / weeks
+    claude_spend = min(weekly_spend, sum(costs.get(s["session_id"]) or 0 for s in sessions if "claude" in (s.get("primary_model") or "").lower()) / weeks)
     other_spend = weekly_spend - claude_spend
     for fid, key, label in (("U03", "verification_ritual", "Verification rituals"), ("U06", "reviewer_every_step", "Reviewer on every step"),
                             ("U05", "mandatory_delegation", "Mandatory delegation"), ("U02", "booster_words", "Booster words")):
@@ -131,7 +131,7 @@ def main(argv=None) -> int:
     for g in sorted(groups, key=lambda g: -g["weekly_usd_high"]):
         md.append(f"| {g['group']} | {g['weekly_usd_low']}–{g['weekly_usd_high']} | {g['confidence']} | {g['method']} |")
     md += ["", f"Unpriced quality findings: {', '.join(quality) or 'none'}", ""] + [f"- {n}" for n in res["notes"]]
-    (od / "gain-estimate.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    write_text(od / "gain-estimate.md", "\n".join(md) + "\n")
     print("\n".join(md))
     return 0
 
