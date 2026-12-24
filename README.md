@@ -6,7 +6,8 @@
 
 <p align="center">
   <b>Find out why your coding agents struggle in your mobile codebase, and what to fix first.</b><br>
-  A Claude Code skill for Android, Kotlin Multiplatform and iOS projects.
+  An agent skill for Android, Kotlin Multiplatform and iOS projects.<br>
+  Works with Claude Code, OpenCode and Codex.
 </p>
 
 <p align="center">
@@ -34,29 +35,41 @@ Often the model is not the problem. The problem is what surrounds it: rules that
 
 ## Install
 
-In Claude Code:
+**Claude Code, Codex, OpenCode and other agents**, with one command (needs Node.js 22.20 or newer):
+
+```bash
+npx skills add lomartins/mobile-harness-auditor -g
+```
+
+The [skills CLI](https://github.com/vercel-labs/skills) asks which agents to install for. To choose them up front, add `-a claude-code -a codex -a opencode`. To update later, run `npx skills update mobile-harness-auditor -g`.
+
+**Claude Code plugin**, with no Node.js needed:
 
 ```
 /plugin marketplace add lomartins/mobile-harness-auditor
 /plugin install mobile-harness-auditor@mobile-harness
 ```
 
-Then open the project you want to audit and ask:
+Pick one method, so the skill is not loaded twice. Then open the project you want to audit and ask:
 
 > Run the weekly harness audit.
 
-You need Python 3.9 or newer and git. There is nothing else to install.
+The scripts need Python 3.9 or newer and git.
+
+| | Claude Code | OpenCode | Codex |
+|---|---|---|---|
+| Run the skill | Yes | Yes | Yes |
+| Learn from past sessions | Yes | Yes | Not yet |
+| Power the deep audit | Yes | Experimental | Not yet |
 
 <details>
-<summary>Install without the plugin system, or for OpenCode</summary>
+<summary>Install by hand</summary>
 
 ```bash
 git clone https://github.com/lomartins/mobile-harness-auditor
 mkdir -p ~/.claude/skills
 cp -r mobile-harness-auditor/plugins/mobile-harness-auditor/skills/mobile-harness-auditor ~/.claude/skills/
 ```
-
-OpenCode can also load skills from `~/.claude/skills`. The audit reads OpenCode history as well as Claude Code history.
 
 </details>
 
@@ -133,6 +146,7 @@ Start with a three-unit pilot to see the real cost on your project. The skill as
 ## Privacy
 
 - The weekly checks run locally, and the scripts send nothing over the network.
+- The optional `npx skills` installer is a separate tool with its own anonymous telemetry. Set `DISABLE_TELEMETRY=1` to turn it off.
 - When your agent reviews the findings, it reads them through the model provider you already use. A deep audit sends project files to that provider too.
 - Reports can contain excerpts from your sessions. They go to `.harness-audit/`, which git ignores automatically.
 - To report a problem with the skill, use its feedback export. It contains only check ids, counts and fixed codes.
