@@ -141,7 +141,7 @@ def check_version_skew(a: Audit, repos: list[Path]):
 
 
 # ---------------------------------------------------------------- build setup
-PROPERTY_RE = re.compile(r"[ \t]*([^#!\s=:][^\s=:]*)[ \t]*[=: \t][ \t]*(\S.*?)[ \t]*")
+PROPERTY_RE = re.compile(r"([^#!\s=:][^\s=:]*)\s*[=:]?\s*(.*)")
 
 
 def gradle_properties(a: Audit, repo: Path, project_file: str) -> dict[str, list[tuple[str, str, int]]]:
@@ -152,8 +152,8 @@ def gradle_properties(a: Audit, repo: Path, project_file: str) -> dict[str, list
     props: dict = {}
     for text, file in ((a.read(repo / "gradle.properties"), project_file), (read_text(home), shown)):
         for i, line in enumerate(text.split("\n"), 1):
-            m = PROPERTY_RE.fullmatch(line)
-            if m:
+            m = PROPERTY_RE.fullmatch(line.strip())
+            if m and m[2]:
                 props.setdefault(m[1], []).append((m[2], file, i))
     return props
 

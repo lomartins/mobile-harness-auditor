@@ -266,9 +266,8 @@ def foreign_git_data(repo: Path, root: Path) -> str | None:
         parts += [Path(cur, n) for cur, dirs, files in os.walk(folder) for n in dirs + files if os.path.islink(os.path.join(cur, n))]
     if not all(any(inside(p, h) for h in homes) for p in parts):
         return "belongs to another folder"
-    for line in read_text(common / "objects/info/alternates").splitlines():
-        if line.strip() and not any(inside(common / "objects" / line, h) for h in homes):
-            return "belongs to another folder in part (`git clone --shared` or `--reference`)"
+    if read_text(common / "objects/info/alternates").strip():  # these can lead on to further folders
+        return "borrows files from another folder (`git clone --shared` or `--reference`)"
     return None
 
 

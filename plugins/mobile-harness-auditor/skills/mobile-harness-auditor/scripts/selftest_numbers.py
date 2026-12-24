@@ -86,6 +86,9 @@ def f04_bill(b: Box):
     b.check("a bill for the task is enough for the cost, but not for tokens", c["delta"]["cost_per_success"]["rel"] == 0 and "output_tokens_mean" not in c["delta"], c["delta"])
     b.write({"labels.csv": "session_id,success,cost_usd\n" + "".join(f"s{i},{'maybe' if i == 7 else 1},{'$5' if i == 6 else 2}\n" for i in range(12))}, od)
     c = compared(b)
+    text = (od / "labels.csv").read_text()
+    b.write({"labels.csv": "\ufeff" + text}, od)
+    b.check("a byte order mark, as Excel writes it, hides no labels", compared(b)["candidate"]["labeled_sessions"] == 5)
     b.check("an unreadable bill or label is unknown, neither another price nor a failure", c["candidate"]["cost_coverage"] == "5/6" and c["candidate"]["labeled_sessions"] == 5 and c["candidate"]["success_rate"] == 1 and any("not yes or no" in w for w in c["warnings"]), c["candidate"])
 
 
@@ -105,6 +108,19 @@ def f04_opencode(b: Box):
     b.check("a reply without cost and tokens", (run({"cost": None, "tokens": None})["cost_total"], run({"tokens": None})["output_tokens_mean"]) == (None, None))
     b.check("cost 0 for used tokens means no price", run({"cost": 0})["cost_total"] is None)
     b.check("an answer with cost 0 and no tokens was not counted by the gateway", run({"cost": 0, "tokens": {"input": 0, "output": 0}})["cost_total"] is None)
+
+
+def f04_opencode_reasoning(b: Box):
+    """OpenCode stores reasoning apart from output and bills both at the output rate."""
+    setup(b, prices={"models": {"glm": {"input": 0, "output": 1_000_000}}})
+
+    def cost(tokens: dict):
+        info = {"role": "assistant", "modelID": "glm", "time": {"created": NOW.timestamp() * 1000 - 9e7}, "tokens": tokens, "cost": 0}
+        b.write({"oc.json": {"info": {"id": "s", "directory": str(b.repo)}, "messages": [{"info": info, "parts": [{"type": "text", "text": "Finished"}]}]}}, b.tmp)
+        b.weekly("--opencode-export", b.tmp / "oc.json")
+        return b.j("metrics-compare.json")["candidate"]["cost_total"]
+    b.check("reasoning is part of the cost", cost({"input": 1, "output": 2, "reasoning": 3}) == 5, cost({"input": 1, "output": 2, "reasoning": 3}))
+    b.check("a missing count is unknown", cost({"input": 1, "output": 2}) is None)
 
 
 def f04_invalid_records(b: Box):
@@ -131,6 +147,9 @@ def f05_one_session_two_files(b: Box):
     b.session("first", [one, short])
     b.session("second", [two, three], folder="-moved")
     b.check("the final usage of a reply wins over a cut-off copy", collected(b)["same"]["usage"]["output"] == 300)
+    b.session("first", [two])
+    b.session("second", [one, short], folder="-moved")
+    b.check("also when the cut-off copy is in the file with every message", collected(b)["same"]["usage"]["output"] == 200, collected(b)["same"]["usage"])
 
 
 def f05_distinct_sessions(b: Box):

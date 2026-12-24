@@ -69,6 +69,10 @@ def session_cost(s: dict, pricing: dict, labels: dict) -> tuple[float | None, st
         used = {k: known(t["usage"].get(k)) for k in ("input", "output", "cache_read", "cache_write")}
         if used["input"] is None or used["output"] is None:  # cache counts are optional: a model without a cache has none
             return None, "incomplete usage"
+        if s.get("source") == "opencode":  # its output count leaves reasoning out, and both cost the same; Claude Code's includes it
+            if known(t["usage"].get("reasoning")) is None:
+                return None, "incomplete usage"
+            used["output"] += t["usage"]["reasoning"]
         price = price_for(t.get("model"), pricing) or {}
         for k, n in used.items():
             if n:
@@ -124,7 +128,7 @@ def load_labels(path: str | None) -> dict:
     if not path:
         return {}
     try:
-        rows = list(csv.DictReader(io.StringIO(read_text(Path(path), None).replace("\0", ""))))
+        rows = list(csv.DictReader(io.StringIO(read_text(Path(path), None).replace("\0", "").lstrip("\ufeff"))))
     except csv.Error as e:
         print(f"[warn] cannot read {path}: {e}", file=sys.stderr)
         return {}

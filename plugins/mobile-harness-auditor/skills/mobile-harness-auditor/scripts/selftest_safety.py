@@ -519,7 +519,7 @@ def d_foreign_git_indirect(b: Box):
     b.git("submodule", "add", "-q", b.tmp / "private", "lib", cwd=b.tmp / "super")
     branch = b.git("symbolic-ref", "HEAD", cwd=b.tmp / "private")
     head = b.git("rev-parse", "HEAD", cwd=b.tmp / "private")
-    for kind in ("submodule", "nested submodule", "alternates", "known commit", "object links", "packed-refs", "planted git dir"):
+    for kind in ("submodule", "nested submodule", "alternates", "known commit", "two steps", "object links", "packed-refs", "planted git dir"):
         evil = repo = b.tmp / f"evil-{kind}"
         if kind == "submodule":
             b.write({".git": "gitdir: ../super/.git/modules/lib\n"}, evil)
@@ -533,7 +533,7 @@ def d_foreign_git_indirect(b: Box):
             b.commit({"AGENTS.md": RULES}, evil)
             ref = evil / ".git" / branch
             ref.unlink()
-            if kind == "known commit":
+            if kind in ("known commit", "two steps"):
                 ref.write_text(head + "\n")
             elif kind == "packed-refs":
                 b.git("pack-refs", "--all", cwd=b.tmp / "private")
@@ -541,14 +541,16 @@ def d_foreign_git_indirect(b: Box):
                 (b.tmp / "private/.git" / branch).write_text(head + "\n")
             else:
                 ref.symlink_to(b.tmp / "private/.git" / branch)
-            if kind != "object links":
+            if kind == "two steps":  # the first folder is ours, but names the other one
+                b.write({"objects/info/alternates": "../more\n", "more/info/alternates": "../../../private/.git/objects\n"}, evil / ".git")
+            elif kind != "object links":
                 b.write({"objects/info/alternates": "../../../private/.git/objects\n"}, evil / ".git")
             else:
                 for d in (b.tmp / "private/.git/objects").glob("??"):
                     if not (evil / ".git/objects" / d.name).exists():
                         (evil / ".git/objects" / d.name).symlink_to(d)
         r = b.deep("plan", repo=repo)
-        b.check(f"git data of another repo is refused ({kind})", r.returncode and re.search("belongs to another|git does not accept the repo", r.stderr) and not holding(evil, "PRIVATE-MARKER"), r.stderr[-300:])
+        b.check(f"git data of another repo is refused ({kind})", r.returncode and re.search("belongs to another|borrows files from another|git does not accept the repo", r.stderr) and not holding(evil, "PRIVATE-MARKER"), r.stderr[-300:])
     b.git("clone", "-q", "--shared", b.tmp / "private", b.tmp / "shared", cwd=b.tmp)
     r = b.deep("plan", repo=b.tmp / "shared")
     b.check("a clone that borrows objects is refused with the way out", r.returncode and "--shared" in r.stderr and "Clone the repo normally" in r.stderr, r.stderr[-300:])
@@ -1380,7 +1382,7 @@ def v_children(b: Box):
     env = {**b.env, "FAKE": json.dumps({"log": str(b.engine_log), "sleep": 20, "child": f"sleep 2; touch '{mark}'"})}
     n = len(b.calls())
     p = subprocess.Popen([sys.executable, str(HERE / "deep_audit.py"), "run", "--repo", str(b.repo)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    wait_for(lambda: len(b.calls()) > n)
+    wait_for(lambda: b.engine_log.read_text().count("\n") > n)  # finished lines only
     p.send_signal(signal.SIGTERM)
     p.wait(timeout=30)
     time.sleep(2.5)
@@ -1410,7 +1412,8 @@ def v_data_rule(b: Box):
 def v_crafted_text(b: Box):
     """Files that made a check slow, fail or explode."""
     many = "".join(f"- {w} use alpha beta gamma delta module\n" for w in ("Always", "Never") for _ in range(400))
-    b.commit({"AGENTS.md": many + "- Read `" + "x" * 300 + ".md` and `docs/" + "y" * 300 + "` and run `./gradlew :" + "z" * 300 + ":test`.\n", "a.sh": "gradle\n-" * 60_000, "b.sh": "adb\n" * 60_000 + "dumpsys\n" * 9000})
+    b.commit({"AGENTS.md": many + "- Read `" + "x" * 300 + ".md` and `docs/" + "y" * 300 + "` and run `./gradlew :" + "z" * 300 + ":test`.\n", "a.sh": "gradle\n-" * 60_000, "b.sh": "adb\n" * 60_000 + "dumpsys\n" * 9000, "c.sh": "xcodebuild \\\n" * 40_000,
+              "settings.gradle": "", "gradle.properties": "a=b" + " " * 200_000 + "c\n" + "a" + " " * 200_000 + "\n"})
     (b.repo / "CLAUDE.md").symlink_to("n" * 300)
     b.commit()
     t = time.time()

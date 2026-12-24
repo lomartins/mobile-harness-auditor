@@ -282,8 +282,7 @@ def merge_files(sessions: list[dict], st: Stats) -> list[dict]:
                     by_content.setdefault(text, []).append(t)
                 elif t["role"] == "assistant":
                     st.replayed += 1
-                    if t["usage"].get("output", 0) > old["usage"].get("output", 0):
-                        old["usage"] = t["usage"]  # the other file stops in the middle of this reply
+                    old["usage"] = t["usage"] = max(old["usage"], t["usage"], key=lambda u: u.get("output", 0))  # one file may stop in the middle of the reply
                 by_id.update(dict.fromkeys(ids, old or t))
                 holds[-1].add(id(old or t))
         whole = next((s for s, held in zip(group, holds) if len(held) == len(merged)), None)
