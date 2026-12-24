@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import platform
 import re
 import sys
@@ -24,7 +25,7 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import model_family, read_jsonl, write_json  # noqa: E402
+from hx_common import as_dict, as_list, check_output, model_family, number as finite, read_jsonl, read_text, write_json  # noqa: E402
 
 VERDICTS = {"correct", "false_positive", "unclear", "missed"}
 REASONS = {
@@ -42,13 +43,14 @@ FILES = ("static", "reasoning", "output", "workspace")
 
 def load(path: Path):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(read_text(path))
+    except (ValueError, RecursionError):
         return None
+    return data if isinstance(data, dict) else None
 
 
 def number(v):
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    return v if not isinstance(v, str) and finite(v) == v else None
 
 
 def build(d: Path, verdicts: Path | None) -> dict:
@@ -58,25 +60,26 @@ def build(d: Path, verdicts: Path | None) -> dict:
     for name in FILES:
         data = load(d / f"{name}-findings.json")
         present[name] = data is not None
-        for f in (data or {}).get("findings", []):
-            if CHECK_ID_RE.fullmatch(str(f.get("id"))) and f.get("severity") in SEVERITIES:
+        for f in map(as_dict, as_list((data or {}).get("findings"))):
+            if CHECK_ID_RE.fullmatch(str(f.get("id"))) and str(f.get("severity")) in SEVERITIES:
                 checks.setdefault(f["id"], Counter())[f["severity"]] += 1
             else:
                 dropped += 1
 
     families = []
-    for i, p in enumerate((load(d / "command-families.json") or {}).get("families", [])[:30], 1):
-        families.append({"command": f"cmd{i}", "kind": p.get("kind") if p.get("kind") in KINDS else "other",
+    for i, p in enumerate(map(as_dict, as_list((load(d / "command-families.json") or {}).get("families"))[:30]), 1):
+        families.append({"command": f"cmd{i}", "kind": p["kind"] if str(p.get("kind")) in KINDS else "other",
                          **{k: number(p.get(k)) for k in ("calls", "tokens_mean", "tokens_p95", "context_share", "noise_mean",
                                                           "duration_p50", "duration_p95", "fail_rate", "truncated_calls")}})
 
     sources, models, roles = Counter(), Counter(), Counter()
     with_reasoning = 0
     for s in read_jsonl(d / "sessions.jsonl"):
-        sources[s.get("source") if s.get("source") in SOURCES else "other"] += 1
+        sources[s["source"] if str(s.get("source")) in SOURCES else "other"] += 1
         models[model_family(s.get("primary_model")) or "other"] += 1
-        with_reasoning += any(t.get("reasoning") for t in s.get("turns", []))
-        roles["turns_with_tool_calls"] += sum(1 for t in s.get("turns", []) if t.get("tool_calls"))
+        turns = [as_dict(t) for t in as_list(s.get("turns"))]
+        with_reasoning += any(t.get("reasoning") for t in turns)
+        roles["turns_with_tool_calls"] += sum(1 for t in turns if t.get("tool_calls"))
 
     reviews: Counter = Counter()
     if verdicts and verdicts.exists():
@@ -106,6 +109,8 @@ def main(argv=None) -> int:
     d = Path(a.dir)
     if not d.is_dir():
         ap.error("--dir does not exist")
+    full = Path(os.path.abspath(d))
+    check_output(d, next((p.parent for p in full.parents if p.name == ".harness-audit"), full))
     res = build(d, Path(a.verdicts) if a.verdicts else None)
     out = Path(a.out) if a.out else d / "feedback.json"
     write_json(out, res)
