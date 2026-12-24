@@ -2,10 +2,10 @@
 """Audit session history and reasoning for loops, rule friction, contradictions and stale rules.
 
 Usage:
-  reasoning_audit.py --repo . [--sessions .harness-audit/sessions.jsonl] [--rules .harness-audit/rules.json] [--out DIR]
+  reasoning_audit.py --repo . [--sessions .harness-audit/sessions.jsonl] [--rules FILE] [--out DIR]
 
-Inputs come from collect_history.py and static_audit.py. Writes <out>/reasoning-findings.json/.md
-and <out>/session-scores.json (per-session loop score, used by metrics.py).
+Sessions come from collect_history.py, and rules from the repo itself. Writes <out>/reasoning-findings.json/.md
+and <out>/session-scores.json (per-session loop score, used by metrics.py only for the same data).
 
 Note: Claude Code stores thinking blocks empty unless thinking display is enabled, so for Claude
 sessions the audit relies on visible text and the tool-call sequence. DeepSeek, Kimi and GLM
@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hx_common import (VERSION, all_rules, clip, error_key, finding, findings_markdown, jaccard, load_sessions, out_dir, read_json,  # noqa: E402
-                       redact, shingles, sort_findings, tokens, write_json, write_text)
+                       redact, session_digest, shingles, sort_findings, tokens, write_json, write_text)
 
 CONFLICT_RE = re.compile(
     r"(contradict\w*|conflict\w*|inconsistent|on the other hand the (rules?|instructions?)|"
@@ -98,7 +98,7 @@ def sentences(text: str) -> list[str]:
 def audit_session(s: dict, rules: list[dict], findings: list, rule_hits: Counter, rule_friction: Counter):
     sid = s["session_id"]
     model = s.get("primary_model") or "?"
-    turns = s["turns"]
+    turns, digest = s["turns"], session_digest(s)
     call_counts: Counter = Counter()
     fail_counts: Counter = Counter()
     seen_calls: dict = {}
@@ -223,7 +223,10 @@ def audit_session(s: dict, rules: list[dict], findings: list, rule_hits: Counter
                                     scope=model, data={"session": sid}))
             break
     score = loop_turns + 2 * sum(1 for n in fail_counts.values() if n >= 2) + repeated_reasoning
-    return {"session_id": sid, "model": model, "source": s.get("source"), "loop_score": score, "truncations": truncations,
+    replies = [t for t in turns if t["role"] == "assistant"]
+    if replies and not any(t.get("stop_reason") for t in replies):
+        truncations = None  # this source does not say why replies ended
+    return {"session_id": sid, "model": model, "source": s.get("source"), "inputs": digest, "loop_score": score, "truncations": truncations,
             "errors": errors, "user_corrections": corrections, "assistant_turns": s.get("assistant_turns", 0),
             # Scores are comparable only when this version both collected and scored the session.
             "tool_version": VERSION if s.get("tool_version") == VERSION else "mixed"}
@@ -253,9 +256,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     repo = Path(a.repo).resolve()
     od = out_dir(repo, a.out)
-    sessions = load_sessions(Path(a.sessions) if a.sessions else od / "sessions.jsonl")
-    rules_path = Path(a.rules) if a.rules else od / "rules.json"
-    rules = read_json(rules_path, []) or all_rules(repo)
+    sessions = load_sessions(Path(a.sessions)) if a.sessions else load_sessions(od / "sessions.jsonl", repo)
+    rules = read_json(Path(a.rules), []) if a.rules else all_rules(repo)  # never a rules.json left in the folder: it may be old, or another repo's
 
     findings, scores = [], []
     rule_hits, rule_friction = Counter(), Counter()

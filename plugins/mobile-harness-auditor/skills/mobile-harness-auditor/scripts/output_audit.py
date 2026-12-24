@@ -64,9 +64,9 @@ def main(argv=None) -> int:
     cfg = load_config(repo)
     th = cfg["thresholds"]
     clis = set(cfg.get("cli_names") or []) | set(a.cli)
-    sessions = load_sessions(Path(a.sessions) if a.sessions else od / "sessions.jsonl")
+    sessions = load_sessions(Path(a.sessions)) if a.sessions else load_sessions(od / "sessions.jsonl", repo)
 
-    fam = defaultdict(lambda: {"calls": 0, "tokens": [], "noise": [], "duration": [], "fails": 0, "sessions": set(),
+    fam = defaultdict(lambda: {"calls": 0, "tokens": [], "noise": [], "duration": [], "results": 0, "fails": 0, "says_failed": 0, "sessions": set(),
                                "examples": [], "truncated": 0, "no_error_line_on_fail": 0, "ansi": 0, "kind": "other",
                                "raw_commands": defaultdict(int)})
     total_tool_tokens = unreadable = 0
@@ -105,6 +105,8 @@ def main(argv=None) -> int:
                     d["truncated"] += 1 if st.get("truncated_by_harness") else 0
                 if res and res.get("duration_s") is not None:
                     d["duration"].append(res["duration_s"])
+                d["results"] += res is not None
+                d["says_failed"] += bool(res and not res.get("is_error") and st.get("fail_marker"))
                 if res and res.get("is_error"):
                     d["fails"] += 1
                     if st and not st.get("error_lines"):
@@ -165,12 +167,14 @@ def main(argv=None) -> int:
         tok = d["tokens"]
         prof = {
             "family": f, "kind": d["kind"], "calls": d["calls"], "sessions": len(d["sessions"]),
-            "tokens_total": sum(tok), "tokens_mean": round(statistics.fmean(tok)) if tok else 0, "tokens_p95": p95(tok),
-            "context_share": round(sum(tok) / total_tool_tokens, 3) if total_tool_tokens else 0,
+            "tokens_total": sum(tok), "tokens_mean": round(statistics.fmean(tok)) if tok else None, "tokens_p95": p95(tok),
+            "context_share": round(sum(tok) / total_tool_tokens, 3) if total_tool_tokens else None,
             "noise_mean": round(statistics.fmean(d["noise"]), 3) if d["noise"] else None,
             "duration_p50": statistics.median(d["duration"]) if d["duration"] else None, "duration_p95": p95(d["duration"]),
             "duration_total_s": round(sum(d["duration"]), 1) if d["duration"] else None,
-            "fail_rate": round(d["fails"] / d["calls"], 3) if d["calls"] else 0,
+            # fail_rate counts failures the harness saw (exit code). A pipe can hide one: see says_failed_rate and N11.
+            "fail_rate": round(d["fails"] / d["results"], 3) if d["results"] else None,
+            "says_failed_rate": round(d["says_failed"] / d["results"], 3) if d["results"] else None,
             "ansi_calls": d["ansi"], "truncated_calls": d["truncated"], "fails_without_error_line": d["no_error_line_on_fail"],
             "is_project_cli": f.split(" ")[0] in clis, "examples": d["examples"],
             "top_commands": sorted(d["raw_commands"].items(), key=lambda x: -x[1])[:5],
@@ -186,7 +190,7 @@ def main(argv=None) -> int:
             findings.append(finding("N02", sev_up, "Command output is mostly noise", evidence=f"{where}: ~{prof['noise_mean']:.0%} of lines are progress, task lists, duplicates or warnings",
                                     fix="Suppress progress and task lists when not a TTY (or when CI/AGENT env is set); collapse repeated lines; move warnings to a summary count.",
                                     scope="cli-output", data={"family": f}))
-        if prof["context_share"] > th["family_context_share"] and prof["tokens_total"] > 20000:
+        if (prof["context_share"] or 0) > th["family_context_share"] and prof["tokens_total"] > 20000:
             findings.append(finding("N03", "high", "One command family dominates tool-output tokens", evidence=f"{where}: {prof['context_share']:.0%} of all tool output tokens",
                                     fix="Highest-leverage output to shrink first; also check whether the agent calls it more often than needed (see B01).",
                                     scope="cli-output", data={"family": f}))
@@ -227,12 +231,11 @@ def main(argv=None) -> int:
     md = findings_markdown("Command output and build/test audit", items)
     if unreadable:
         md += f"\n{unreadable} shell calls had no readable command; only their results were checked.\n"
-    md += "\n## Command families by context cost\n\n| Family | Kind | Calls | Tokens total | p95/call | Share | Noise | p95 s | Fail |\n|---|---|---|---|---|---|---|---|---|\n"
+    md += "\n## Command families by context cost\n\n| Family | Kind | Calls | Tokens total | p95/call | Share | Noise | p95 s | Exit fails | Says failed, exits 0 |\n|---|---|---|---|---|---|---|---|---|---|\n"
     for p in profiles[:25]:
-        noise = "" if p["noise_mean"] is None else f"{p['noise_mean']:.0%}"
         dur = "" if p["duration_p95"] is None else round(p["duration_p95"])
-        md += (f"| {inert(p['family'])} | {p['kind']} | {p['calls']} | {p['tokens_total']} | {p['tokens_p95']} | {p['context_share']:.0%} | "
-               f"{noise} | {dur} | {p['fail_rate']:.0%} |\n")
+        share, noise, fails, says = ("" if p[k] is None else f"{p[k]:.0%}" for k in ("context_share", "noise_mean", "fail_rate", "says_failed_rate"))
+        md += f"| {inert(p['family'])} | {p['kind']} | {p['calls']} | {p['tokens_total']} | {'' if p['tokens_p95'] is None else p['tokens_p95']} | {share} | {noise} | {dur} | {fails} | {says} |\n"
     write_text(od / "output-findings.md", md)
     print(json.dumps({"families": len(profiles), "tool_output_tokens": total_tool_tokens, "findings": len(items), "out": str(od)}, indent=2))
     return 0
