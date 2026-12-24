@@ -703,7 +703,7 @@ def d_links_in_git_data(b: Box):
     """Each place on its own, so that no other check can hide a missing one. The targets are harmless."""
     b.commit({"AGENTS.md": RULES})
     b.write({"x": "x"}, b.tmp / "else")
-    for place in ("HEAD", "config", "refs/heads/more", "refs/tags/deep/v1", "objects/ff", "objects/info/x", "objects/pack/x.pack", "packed-refs", "logs/x", "z"):
+    for place in ("HEAD", "config", "refs/heads/more", "refs/tags/deep/v1", "objects/zz", "objects/info/x", "objects/pack/x.pack", "packed-refs", "logs/x", "z"):
         repo = b.tmp / place.replace("/", "-")
         b.git("clone", "-q", b.repo, repo, cwd=b.tmp)
         p = repo / ".git" / place
@@ -733,6 +733,71 @@ def d_links_in_git_data(b: Box):
     (b.repo / ".git/hooks").mkdir(exist_ok=True)
     (b.repo / ".git/hooks/pre-commit").symlink_to("../../AGENTS.md")
     b.check("a hook that is a link to a script of the project is no problem", b.deep("plan").returncode == 0)
+    (b.repo / ".git/hooks").rename(b.repo / "githooks")
+    (b.repo / ".git/hooks").symlink_to("../githooks")
+    b.check("nor is a hooks folder that is a link", b.deep("plan").returncode == 0)
+
+
+def d_git_data_called_hooks(b: Box):
+    """Links are accepted in a hooks folder, but not when the git data itself has that name."""
+    b.commit({"AGENTS.md": "- PRIVATE-MARKER\n"}, b.tmp / "private")
+    head = b.git("symbolic-ref", "HEAD", cwd=b.tmp / "private")
+    config = "[core]\n\trepositoryformatversion = 0\n"
+    for kind, data in (("submodule", ".git/modules/hooks"), ("worktree", "hooks")):
+        evil = b.tmp / f"evil-{kind}"
+        b.commit({"AGENTS.md": RULES}, evil) if kind == "submodule" else evil.mkdir()
+        common = evil / data
+        common.mkdir(parents=True)
+        for name in ("objects", "refs"):
+            (common / name).symlink_to(b.tmp / "private/.git" / name)
+        if kind == "submodule":
+            b.write({"HEAD": f"ref: {head}\n", "config": config + "\tworktree = ../../../sub\n"}, common)
+            b.write({"sub/.git": "gitdir: ../.git/modules/hooks\n"}, evil)
+        else:
+            b.write({"config": config, "worktrees/w/HEAD": f"ref: {head}\n", "worktrees/w/commondir": "../..\n", "worktrees/w/gitdir": "../../../.git\n"}, common)
+            b.write({".git": "gitdir: hooks/worktrees/w\n"}, evil)
+        r = b.deep("plan", repo=evil)
+        b.check(f"links in {kind} data called hooks are refused", r.returncode and "is a link" in r.stderr and not holding(evil, "PRIVATE-MARKER"), r.stderr[-300:])
+    b.commit({"AGENTS.md": RULES}, b.tmp / "lib")
+    b.commit({"AGENTS.md": RULES})
+    b.git("submodule", "add", "-q", b.tmp / "lib", "hooks")
+    b.commit()
+    (b.repo / ".git/modules/hooks/hooks").mkdir(exist_ok=True)
+    (b.repo / ".git/modules/hooks/hooks/pre-commit").symlink_to("../../../../AGENTS.md")
+    b.check("a real submodule called hooks, with a linked hook, is audited", b.deep("plan").returncode == 0 and b.deep("plan", repo=b.repo / "hooks").returncode == 0)
+
+
+def d_pack_index_names_paths(b: Box):
+    """A multi-pack-index holds pack names, and git accepts ../ in them."""
+    import hashlib
+    import struct
+    private, evil = b.tmp / "private", b.tmp / "evil"
+    b.commit({"AGENTS.md": "- PRIVATE-MARKER\n"}, private)
+    b.commit({"AGENTS.md": RULES}, evil)
+    b.git("gc", "-q", cwd=private)
+    b.git("multi-pack-index", "write", cwd=private)
+    pack = next((private / ".git/objects/pack").glob("*.idx")).name.encode()
+    old = (private / ".git/objects/pack/multi-pack-index").read_bytes()
+    n, body = old[6], old[:-20]
+    toc = [(body[12 + 12 * i:][:4], struct.unpack(">Q", body[16 + 12 * i:][:8])[0]) for i in range(n + 1)]
+    parts = [[key, body[at:toc[i + 1][1]]] for i, (key, at) in enumerate(toc[:-1])]
+    for part in parts:
+        if part[0] == b"PNAM":
+            name = b"../../../../private/.git/objects/pack/" + pack + b"\0"
+            part[1] = name + b"\0" * (-len(name) % 4)
+    at, head = 12 + 12 * (n + 1), body[:12]
+    for key, data in parts:
+        head += key + struct.pack(">Q", at)
+        at += len(data)
+    new = head + b"\0" * 4 + struct.pack(">Q", at) + b"".join(data for _, data in parts)
+    (evil / ".git/objects/pack/multi-pack-index").write_bytes(new + hashlib.sha1(new).digest())
+    (evil / ".git" / b.git("symbolic-ref", "HEAD", cwd=evil)).write_text(b.git("rev-parse", "HEAD", cwd=private) + "\n")
+    r = subprocess.run(["git", "show", "HEAD:AGENTS.md"], cwd=evil, env=b.env, capture_output=True, text=True)
+    if "PRIVATE" not in r.stdout:
+        b.check("this git does not follow such names itself", True)
+        return
+    r = b.deep("plan", repo=evil)
+    b.check("a pack outside the object folder is not read", r.returncode and "Traceback" not in r.stderr and not holding(evil, "PRIVATE-MARKER"), r.stderr[-300:])
 
 
 def d_objects_are_pinned(b: Box):

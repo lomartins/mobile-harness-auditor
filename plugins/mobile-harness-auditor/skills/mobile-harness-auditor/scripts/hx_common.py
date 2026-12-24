@@ -522,7 +522,7 @@ def all_rules(repo: Path) -> list[dict]:
 # ------------------------------------------------------------------------ git
 # The audited repo's own .git/config can name programs that ordinary read commands start. Every git call goes
 # through git_run, which switches those off. Values given with -c win over the repo's config.
-_GIT_SAFE = ("core.fsmonitor=", "core.hooksPath=/dev/null", "core.pager=cat", "core.sshCommand=false", "core.askPass=", "credential.helper=", "core.alternateRefsCommand=", "core.quotePath=false",
+_GIT_SAFE = ("core.fsmonitor=", "core.hooksPath=/dev/null", "core.pager=cat", "core.sshCommand=false", "core.askPass=", "credential.helper=", "core.alternateRefsCommand=", "core.quotePath=false", "core.multiPackIndex=false",  # that index names packs by path, also outside the repo
              "log.showSignature=false", "gpg.program=false", "gpg.ssh.program=false", "gpg.x509.program=false", "diff.external=", "submodule.recurse=false", "status.submoduleSummary=false",
              "safe.bareRepository=explicit", "protocol.allow=never")
 _GIT_KEEP = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_EXEC_PATH")

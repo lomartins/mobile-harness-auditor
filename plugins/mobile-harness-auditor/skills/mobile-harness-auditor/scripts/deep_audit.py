@@ -278,7 +278,8 @@ def git_objects(repo: Path) -> Path | None:
             raise ValueError("belongs to another folder")
     for cur, dirs, files in os.walk(common):
         for n in dirs + files:
-            if os.path.islink(os.path.join(cur, n)) and os.path.basename(cur) != "hooks":  # people link their hooks, and we run none
+            # People link their hooks, and we run none. But a submodule can be called `hooks` too: then this is its git data.
+            if os.path.islink(os.path.join(cur, n)) and (os.path.basename(cur) != "hooks" or os.path.samefile(cur, common)) and Path(cur, n) != common / "hooks":
                 raise ValueError(f"is not as git makes it: {os.path.join(cur, n)} is a link")
     if os.path.lexists(common / "objects/info/alternates"):
         raise ValueError("borrows files from another folder (`git clone --shared` or `--reference`)")
