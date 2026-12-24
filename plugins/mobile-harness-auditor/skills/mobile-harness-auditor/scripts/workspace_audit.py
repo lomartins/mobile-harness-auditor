@@ -18,8 +18,8 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import (all_rules, clip, finding, findings_markdown, git, nested_repos, out_dir, read_jsonc,  # noqa: E402
-                       read_text, sort_findings, write_json)
+from hx_common import (all_rules, clip, finding, findings_markdown, git, git_changes, git_paths, inside, nested_repos,  # noqa: E402
+                       out_dir, read_jsonc, read_repo, read_text, short_lines, sort_findings, write_json, write_text)
 
 MANIFESTS = (".gitmodules", "west.yml", "default.xml", ".meta", ".meta.yaml", "mani.yaml", "workspace.yaml", "workspace.lock", "workspace.json")
 UNSCOPED_RE = re.compile(r"\b(run (the |all )?tests|build the (app|project)|the (repo|repository|app|project)|rode os testes|o projeto)\b", re.I)
@@ -36,27 +36,46 @@ class Audit:
     def add(self, *a, **k):
         self.items.append(finding(*a, **k))
 
+    def read(self, p: Path) -> str:
+        return short_lines(read_repo(p, self.root))
+
     def rel(self, p: Path) -> str:
         return "." if p == self.root else str(p.relative_to(self.root))
 
 
 def files_of(repo: Path) -> list[str]:
     """Tracked files when git is available; it is fast on large repos and skips build output."""
-    out = git(repo, "ls-files")
-    return out.splitlines() if out else []
+    return git_paths(repo, "ls-files", "-z")
+
+
+def submodule_problems(a: Audit, repo: Path) -> list[str]:
+    """W03 for the entries of one index. Works without the module's files, so also in a fresh clone.
+    Returns the declared submodule paths, relative to `repo`."""
+    up, prefix = git(repo, "rev-parse", "--show-cdup"), git(repo, "rev-parse", "--show-prefix") or ""
+    if up is None:
+        return []
+    modules = repo / up / ".gitmodules"
+    values = git_paths(repo, "config", "-z", "-f", str(modules), "--get-regexp", r"^submodule\..*\.path$") if modules.is_file() and inside(modules, repo / up) else []
+    declared = {v.split("\n", 1)[-1].rstrip("/") for v in values}
+    for entry in git_paths(repo, "ls-files", "-s", "-z"):
+        if entry.startswith("160000 "):
+            path = entry.split("\t", 1)[1]
+            if prefix + path not in declared:
+                a.add("W03", "high", "Submodule entry without .gitmodules", file=str(Path(a.rel(repo)) / path),
+                      fix="A fresh clone gets an empty folder. Remove the entry with `git rm --cached`, then ignore the repo or declare it as a submodule.", scope="workspace", confidence="high")
+    return [d[len(prefix):] for d in declared if d.startswith(prefix)]
 
 
 # ------------------------------------------------------------------ workspace
-def check_workspace(a: Audit, repos: list[Path]):
+def check_workspace(a: Audit, repos: list[Path], submodules: list[str]):
     if not repos:
         return
     root = a.root
-    negations = read_text(root / ".ignore") + "\n" + read_text(root / ".rgignore")
-    submodules = read_text(root / ".gitmodules")
+    negations = a.read(root / ".ignore") + "\n" + a.read(root / ".rgignore")
     root_is_repo = git(root, "rev-parse", "--git-dir") is not None
     for r in repos:
         name = a.rel(r)
-        ignored = git(root, "check-ignore", "-v", name) if root_is_repo else None
+        ignored = git(root, "check-ignore", "-v", "--", name) if root_is_repo else None
         negated = re.search(rf"^!/?{re.escape(name)}(/|\s*$)", negations, re.M)
         if ignored:
             src = ignored.split(":", 1)[0]
@@ -64,7 +83,7 @@ def check_workspace(a: Audit, repos: list[Path]):
             if not (local and negated):
                 a.add("W01", "medium" if negated else "high", "Nested repo is hidden from agent search", file=name,
                       evidence=f"ignored by {ignored.split(chr(9))[0]}" + ("; .ignore negation helps ripgrep only" if negated else ""),
-                      fix="Searches from the workspace root skip ignored folders, so the agent can conclude that code does not exist. Ignore the folder in .git/info/exclude instead of .gitignore, and add `!/" + name + "/` to .ignore.",
+                      fix="Searches from the workspace root skip ignored folders, so the agent can conclude that code does not exist. Ignore the folder in .git/info/exclude instead of .gitignore, and add a `!/<repo>/` line to .ignore.",
                       scope="workspace", confidence="high")
         elif root_is_repo and name not in submodules:
             a.add("W02", "medium", "Nested repo is neither ignored nor declared", file=name,
@@ -75,32 +94,26 @@ def check_workspace(a: Audit, repos: list[Path]):
         elif has_agents and not has_claude and (root / "CLAUDE.md").exists():
             a.add("W05", "high", "Repo rules are skipped by Claude Code", file=f"{name}/AGENTS.md",
                   evidence="the root has CLAUDE.md and this repo only has AGENTS.md",
-                  fix="By default Claude Code reads AGENTS.md only when no CLAUDE.md applies. Add a CLAUDE.md containing `@AGENTS.md` to this repo.", scope="claude-code", confidence="high", kind="safe-fix")
-        status = git(r, "status", "--porcelain")
+                  fix="By default Claude Code reads AGENTS.md only when no CLAUDE.md applies. Add a CLAUDE.md containing `@AGENTS.md` to this repo.", scope="claude-code", confidence="high")
+        changed = git_changes(r)
         branch = git(r, "symbolic-ref", "-q", "--short", "HEAD")
-        unpushed = git(r, "log", "--branches", "--not", "--remotes", "--oneline", "-n", "50") if git(r, "remote") else None
-        state = [s for s, on in ((f"{len(status.splitlines()) if status else 0} uncommitted files", status), ("detached HEAD", branch is None), ("unpushed commits", unpushed)) if on]
+        unpushed = git(r, "rev-list", "--branches", "--not", "--remotes", "-n", "1") if git(r, "remote") else None
+        state = [s for s, on in ((f"{changed} uncommitted files", changed), ("detached HEAD", branch is None), ("unpushed commits", unpushed)) if on]
         if state:
             a.add("W07", "info", "Nested repo has local state to protect", file=name, evidence=", ".join(state),
                   fix="Record commit and dirty state with every build and evidence bundle; `git clean -ffdx` at the root would delete this work.", scope="workspace")
-        settings = read_jsonc(r / ".claude" / "settings.json") if (r / ".claude" / "settings.json").exists() else None
+        settings = read_jsonc(r / ".claude" / "settings.json", root)
         if (settings and (settings.get("hooks") or settings.get("permissions"))) or any((r / n).exists() for n in ("opencode.json", "opencode.jsonc")):
             a.add("W08", "high", "Repo guards do not apply when agents start at the root", file=name,
                   evidence="hooks, permissions or OpenCode config defined inside the nested repo",
                   fix="Shared settings load from the launch folder only. Move guards that must always hold to the root config, or start single-repo work inside the repo.", scope="workspace")
-    if root_is_repo and git(root, "ls-files", "-s"):
-        for line in git(root, "ls-files", "-s").splitlines():
-            if line.startswith("160000"):
-                path = line.split("\t", 1)[1]
-                if path not in submodules:
-                    a.add("W03", "high", "Submodule entry without .gitmodules", file=path, fix=f"`git rm --cached {path}`, then ignore or declare the repo.", scope="workspace", confidence="high")
     if len(repos) >= 2 and not any((root / m).exists() for m in MANIFESTS):
         a.add("W06", "high", "Nested repos are not pinned to known-compatible revisions", evidence=", ".join(a.rel(r) for r in repos),
               fix="Keep a manifest with one commit per repo and have the build tool check it; otherwise evidence can come from a mix of versions nobody shipped.", scope="workspace")
     skills = defaultdict(list)
     for r in [root, *repos]:
         for base in (".claude/skills", ".opencode/skills", ".agents/skills"):
-            for s in (r / base).glob("*/SKILL.md"):
+            for s in (r / base).glob("*/SKILL.md") if inside(r / base, root) else ():
                 skills[s.parent.name].append(a.rel(s))
     for n, paths in skills.items():
         if len(paths) > 1:
@@ -115,9 +128,9 @@ def check_workspace(a: Audit, repos: list[Path]):
 def check_version_skew(a: Audit, repos: list[Path]):
     versions = defaultdict(dict)
     for r in repos:
-        text = read_text(r / "gradle" / "libs.versions.toml")
+        text = a.read(r / "gradle" / "libs.versions.toml")
         m = re.search(r"^\[versions\](.*?)(?=^\[|\Z)", text, re.S | re.M)
-        for k, v in re.findall(r'^\s*([\w.-]+)\s*=\s*"([^"]+)"', m.group(1) if m else "", re.M):
+        for k, v in re.findall(r'^[ \t]*([\w.-]+)[ \t]*=[ \t]*"([^"\n]+)"', m.group(1) if m else "", re.M):
             if SHARED_VERSIONS.match(k):
                 versions[k.lower()][a.rel(r)] = v
     for k, by in versions.items():
@@ -132,7 +145,7 @@ def check_gradle(a: Audit, repo: Path, tracked: list[str]):
         return
     where = a.rel(repo)
     pf = str(Path(where) / "gradle.properties")
-    text = "\n".join(l for l in (read_text(repo / "gradle.properties") + "\n" + read_text(Path.home() / ".gradle" / "gradle.properties")).splitlines() if not l.strip().startswith("#"))
+    text = "\n".join(l for l in (a.read(repo / "gradle.properties") + "\n" + read_text(Path.home() / ".gradle" / "gradle.properties")).splitlines() if not l.strip().startswith("#"))
     props = {k.strip(): v.strip() for k, _, v in (l.partition("=") for l in text.splitlines()) if v}
 
     def on(k):
@@ -146,7 +159,7 @@ def check_gradle(a: Audit, repo: Path, tracked: list[str]):
     if "org.gradle.jvmargs" not in props:
         a.add("B13", "medium", "Gradle heap not configured", file=pf, fix="The default is 512 MB. Set org.gradle.jvmargs and tune until garbage collection stays under 5% of build time.", scope="android/kmp")
     gradle_files = [f for f in tracked if f.endswith((".gradle", ".gradle.kts"))]
-    texts = {f: read_text(repo / f) for f in gradle_files}
+    texts = {f: a.read(repo / f) for f in gradle_files}
     blob = "\n".join(texts.values())
     kmp = re.search(r'kotlin\("multiplatform"\)|org\.jetbrains\.kotlin\.multiplatform|iosSimulatorArm64\s*\(', blob) is not None
 
@@ -168,9 +181,25 @@ def check_gradle(a: Audit, repo: Path, tracked: list[str]):
             a.add(fid, sev, title, file=str(Path(where) / f), line=line, evidence=f"{ev} ({len(found)} files)", fix=fix, scope=scope)
     if (repo / "buildSrc").is_dir():
         a.add("B18", "medium", "Build logic lives in buildSrc", file=str(Path(where) / "buildSrc"), fix="Any change there invalidates the whole build. Move it to an included build (build-logic).", scope="android/kmp")
-    settings = "\n".join(read_text(repo / n) for n in ("settings.gradle", "settings.gradle.kts"))
+    settings = "\n".join(a.read(repo / n) for n in ("settings.gradle", "settings.gradle.kts"))
     if re.search(r"includeBuild\(?\s*[\"']\.\./", settings) and "substitute(" not in settings:
         a.add("B20", "low", "Composite build without explicit substitutions", file=str(Path(where) / "settings.gradle"), fix="Declare dependencySubstitution rules; without them Gradle always configures the whole included build.", scope="android/kmp")
+
+
+def piped_xcodebuild(text: str) -> tuple[int, str] | None:
+    """First xcodebuild command, continued lines included, whose output goes through a pipe."""
+    start, command = 0, ""
+    for i, line in enumerate(text.split("\n"), 1):
+        start, command = (start, command) if command else (i, "")
+        at = 0 if command else line.find("xcodebuild")
+        if at < 0:
+            continue
+        command += line[at:]
+        if re.search(r"(?<!\|)\|(?!\|)", line[at:]):
+            return start, command
+        if not line.endswith("\\"):
+            command = ""
+    return None
 
 
 def check_scripts(a: Audit, repo: Path, tracked: list[str]):
@@ -189,24 +218,24 @@ def check_scripts(a: Audit, repo: Path, tracked: list[str]):
         full = repo / f
         if full.is_symlink() or not full.is_file() or full.stat().st_size > 500_000:
             continue
-        text = read_text(full)
+        text = a.read(full)
         file = str(Path(a.rel(repo)) / f)
         for fid, sev, rx, title, fix in checks:
             m = re.search(rx, text, re.M)
             if m and not (fid == "B24" and (".github" in p.parts or p.suffix in (".yml", ".yaml"))):
                 a.add(fid, sev, title, file=file, line=text[: m.start()].count("\n") + 1, evidence=m.group(0), fix=fix, scope="evidence" if fid[0] == "E" else "android/kmp")
-        m = re.search(r"xcodebuild[^\n]*(\\\n[^\n]*)*\|(?!\|)", text)
-        if m and "pipefail" not in text and p.suffix != ".md":
-            a.add("B23", "high", "xcodebuild piped without pipefail", file=file, line=text[: m.start()].count("\n") + 1, evidence=clip(m.group(0), 120),
-                  fix="Add `set -o pipefail`; without it a failed build can exit 0.", scope="ios", confidence="high", kind="safe-fix")
+        line = piped_xcodebuild(text) if "pipefail" not in text and p.suffix != ".md" else None
+        if line:
+            a.add("B23", "high", "xcodebuild piped without pipefail", file=file, line=line[0], evidence=clip(line[1], 120),
+                  fix="Add `set -o pipefail`; without it a failed build can exit 0.", scope="ios", confidence="high")
 
 
 def check_app_code(a: Audit, repo: Path):
     if git(repo, "grep", "-lE", r"testTag\(", "--", "*.kt") and not git(repo, "grep", "-l", "testTagsAsResourceId", "--", "*.kt"):
         a.add("E05", "medium", "Compose test tags are invisible to device tools", file=a.rel(repo), fix="Set testTagsAsResourceId = true near the Compose root (debug builds are enough) so layout dumps expose stable ids.", scope="evidence")
-    secure = git(repo, "grep", "-l", "FLAG_SECURE", "--", "*.kt", "*.java")
+    secure = git_paths(repo, "grep", "-l", "-z", "FLAG_SECURE", "--", "*.kt", "*.java")
     if secure:
-        a.add("E06", "medium", "Secure screens block screenshots", file=str(Path(a.rel(repo)) / secure.splitlines()[0]), evidence=f"FLAG_SECURE in {len(secure.splitlines())} files",
+        a.add("E06", "medium", "Secure screens block screenshots", file=str(Path(a.rel(repo)) / secure[0]), evidence=f"FLAG_SECURE in {len(secure)} files",
               fix="Make the evidence command report an explicit `secure_screen` status and fall back to the UI tree; an empty image otherwise looks like a broken app.", scope="evidence")
 
 
@@ -220,7 +249,8 @@ def main(argv=None) -> int:
     a = Audit(root)
     repos = nested_repos(root)
     everything = [root, *repos]
-    check_workspace(a, repos)
+    declared = [submodule_problems(a, r) for r in everything][0]
+    check_workspace(a, repos, declared)
     check_version_skew(a, everything)
     ws = []
     for r in everything:
@@ -228,11 +258,11 @@ def main(argv=None) -> int:
         check_gradle(a, r, tracked)
         check_scripts(a, r, tracked)
         check_app_code(a, r)
-        ws.append({"path": a.rel(r), "commit": git(r, "rev-parse", "HEAD"), "dirty": bool(git(r, "status", "--porcelain")), "tracked_files": len(tracked)})
+        ws.append({"path": a.rel(r), "commit": git(r, "rev-parse", "HEAD"), "uncommitted_files": git_changes(r), "tracked_files": len(tracked)})
     items = sort_findings(a.items)
     write_json(od / "workspace-findings.json", {"findings": items})
     write_json(od / "workspace-map.json", {"root": str(root), "repos": ws})
-    (od / "workspace-findings.md").write_text(findings_markdown("Workspace, build and evidence audit", items), encoding="utf-8")
+    write_text(od / "workspace-findings.md", findings_markdown("Workspace, build and evidence audit", items))
     print(json.dumps({"repos": len(ws), "findings": len(items), "out": str(od)}, indent=2))
     return 0
 
