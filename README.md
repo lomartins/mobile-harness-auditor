@@ -25,6 +25,14 @@
   <a href="#privacy">Privacy</a>
 </p>
 
+> [!WARNING]
+> **Do not use version 0.1.0 on repositories you do not trust, or on projects with sensitive data.** A review found that:
+> - a malicious repository can make it write or delete files outside the project, or run commands set in that repository's git configuration;
+> - reports can contain secrets, or sessions from another project whose folder name starts the same way;
+> - cost comparisons can be wrong, and some fixes labeled safe are not.
+>
+> If you already ran it, do not share the `.harness-audit/` folder, and review every suggested fix before applying it. Version 0.1.1 will fix these problems.
+
 ---
 
 Your agent reruns the same broken build. It ignores a rule you wrote last month. It says a class has no usages when it has forty. You try a bigger model, and the bill grows faster than the results.
