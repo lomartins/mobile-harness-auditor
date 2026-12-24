@@ -7,13 +7,19 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Iterator
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hx_redact import SECRET_RE, redact, redact_all  # noqa: E402,F401  (the other scripts import them from here)
 
 VERSION = "0.1.1"  # same as plugin.json; stored with sessions and scores, which differ between versions
 
@@ -39,41 +45,6 @@ EXTRA_INSTRUCTION_GLOBS = [
     ".opencode/rules/*.md",
 ]
 
-# Key formats that are recognizable on their own.
-SECRET_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]{0,30}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,30}PRIVATE KEY(?: BLOCK)?-----|\Z)"
-    r"|sk-(?:ant|proj|svcacct|admin|or)-[A-Za-z0-9_\-]{16,}|A(?:KIA|SIA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-    r"|gl(?:pat|oas|dt|rt|rtr|cbt|ptt|ft|imt|agent|soat|ffct)-[A-Za-z0-9_\-.]{16,}|AIza[A-Za-z0-9_\-]{30,}|ya29\.[A-Za-z0-9_\-.]{16,}|1//0[A-Za-z0-9_\-]{20,}|GOCSPX-[A-Za-z0-9_\-]{16,}"
-    r"|xox[a-z]-[A-Za-z0-9\-]{10,}|xapp-[A-Za-z0-9\-]{10,}|npm_[A-Za-z0-9]{30,}|pypi-[A-Za-z0-9_\-]{30,}|hooks\.slack\.com/services/[A-Za-z0-9/]+"
-    # Short prefixes count only at the start of a word, or after an escape such as \n or %3D.
-    r"|(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=%[0-9A-F]{2}))(?:sk-[A-Za-z0-9_\-]{16,}|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|hf_[A-Za-z0-9]{30,}|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"
-    r"|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(?:\.[A-Za-z0-9_\-]*)?)"
-)
-_VALUE = r"""(?:\\?"[^"\n]*"|\\?'[^'\n]*'|\\?["']?[^\s"']+)"""  # quoted, or up to the next space
-# A name that says "secret" followed by its value: properties, JSON, Gradle scripts, environment, options.
-SECRET_NAME = r"(?:pass(?:word|wd|phrase|code)|(?:store|key)[_-]?pass|secret(?:[_-]?(?:key|access[_-]?key))?|api[_-]?key|access[_-]?key|account[_-]?key|private[_-]?key|signing[_.-]?(?:in[_-]?memory[_-]?)?key|(?:auth|access|refresh|private|deploy|job|bot|bearer|id)[_-]?token|token|credentials?)"
-SECRET_NAME_RE = re.compile(SECRET_NAME + r"$", re.I)
-_NAMED = (
-    (re.compile(r"(authorization[\"']?\s?[:=]\s?[\"']?(?:(?:bearer|basic|token|digest)\s)?)[^\s\"',]+", re.I), r"\1[REDACTED]"),
-    (re.compile(r"((?:set-)?cookie[\"']?\s?:\s?)[^\n\"']+", re.I), r"\1[REDACTED]"),
-    (re.compile(r"(\b(?:bearer|basic)\s)(?=[A-Za-z0-9+/=._~\-]{0,200}[0-9+/=])[A-Za-z0-9+/=._~\-]{16,}", re.I), r"\1[REDACTED]"),
-    (re.compile(r"(://[^/\s:@\"']{0,80}:)[^/\s@\"']{1,300}(?=@)"), r"\1[REDACTED]"),
-    (re.compile(r"(://)[^/\s:@\"']{16,300}(?=@)"), r"\1[REDACTED]"),
-    # Options whose value follows a space: --password x, -storepass x, --ks-pass pass:x, unlock-keychain -p x
-    (re.compile(r"((?<!\S)--?[\w.\-]{0,40}(?:pass(?:word|wd|phrase)?|secret|token|api-?key)[\s=](?:pass:)?)(?!-)" + _VALUE, re.I), r"\1[REDACTED]"),
-    (re.compile(r"(\b(?:unlock-keychain|create-keychain|sshpass|set-key-partition-list)\b[^\n|;&]{0,80}?\s-[pk]\s?)" + _VALUE), r"\1[REDACTED]"),
-    (re.compile(r"((?<!\S)(?:-u|--user)\s[\"']?[^\s:\"']{1,80}:)[^\s\"']+"), r"\1[REDACTED]"),
-    # Passwords: any value. Other secret names: only values of 8 or more characters, so that "token: 5" stays.
-    (re.compile(r"((?:pass(?:word|wd|phrase|code)|(?:store|key)[_-]?pass)\\?[\"']?\s{0,20}[:=]\s{0,20})" + _VALUE, re.I), r"\1[REDACTED]"),
-    (re.compile(r"(\bpwd\s?=\s?)(?![/~.$\s])" + _VALUE, re.I), r"\1[REDACTED]"),
-    (re.compile("(<[^<>]{0,60}" + SECRET_NAME + r"[\"']?>)[^<]{4,}(?=<)", re.I), r"\1[REDACTED]"),
-    (re.compile(r"((?:pass(?:word|wd|phrase))\s)(?:\"[^\"\n]+\"|'[^'\n]+')", re.I), r"\1[REDACTED]"),
-    (re.compile("(" + SECRET_NAME + r"\\?[\"']?\s{0,20}[:=]\s{0,20})(?:\\?\"[^\"\n]{8,}\"|\\?'[^'\n]{8,}'|[^\s\"',;&]{8,})", re.I), r"\1[REDACTED]"),
-)
-_NAMED_HINT = re.compile(r"pass|pwd|cookie|secret|token|key|credential|authorization|bearer|basic|://|-u\s|--user\s", re.I)
-_SURROGATE_RE = re.compile("[\ud800-\udfff]")
-
-
 # ------------------------------------------------------------- links and io
 def inside(path, root: Path) -> bool:
     """True when `path`, with every link resolved, is `root` or below it (compared by component)."""
@@ -87,8 +58,9 @@ def inside(path, root: Path) -> bool:
         return False
 
 
-def read_text(path: Path, limit: int = 20_000_000) -> str:
-    """Text of a regular file, or "" when it is missing or something else (folder, pipe, device)."""
+def read_text(path: Path, limit: int | None = 20_000_000) -> str:
+    """Text of a regular file, or "" when it is missing or something else (folder, pipe, device). Our own files are
+    read with limit=None: half a JSON file would look damaged, and half a ledger would be written back."""
     try:
         if not path.is_file():
             return ""
@@ -126,7 +98,7 @@ def write_text(path: Path, text: str) -> None:
 
 
 def append_jsonl(path: Path, record: dict) -> None:
-    write_text(path, read_text(path) + json.dumps(record, ensure_ascii=False) + "\n")
+    write_text(path, read_text(path, None) + json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def strip_jsonc(text: str) -> str:
@@ -168,9 +140,14 @@ def as_list(v) -> list:
     return v if isinstance(v, list) else []
 
 
+def known(v) -> float | None:
+    """A finite number that is not negative; None for anything else. Use this for measurements: missing is not zero."""
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0 else None
+
+
 def number(v) -> float:
-    """A finite number that is not negative; 0 for anything else."""
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0 else 0
+    """Like known(), with 0 for anything else. For sums and limits in which a missing value really counts as nothing."""
+    return known(v) or 0
 
 
 def read_jsonc(path: Path, repo: Path | None = None) -> dict | None:
@@ -187,7 +164,7 @@ def read_json(path: Path, default):
     if not path.is_file():
         return default
     try:
-        data = json.loads(read_text(path))
+        data = json.loads(read_text(path, None))
         if isinstance(data, type(default)):
             return data
     except (ValueError, RecursionError):
@@ -204,10 +181,12 @@ MAX_LINE = 50_000_000
 
 
 def read_jsonl(path: Path, skipped: dict | None = None) -> Iterator[dict]:
-    """Objects of a JSONL file. Other lines are skipped and counted in skipped["records"]."""
-    def bad():
+    """Objects of a JSONL file. Other lines are skipped and counted in skipped["records"], and those that are not
+    JSON at all also in skipped["unreadable"]: they may have been anything."""
+    def bad(unreadable: bool = True):
         if skipped is not None:
-            skipped["records"] = skipped.get("records", 0) + 1
+            for key in ("records", "unreadable")[: 1 + unreadable]:
+                skipped[key] = skipped.get(key, 0) + 1
     try:
         if not path.is_file():
             return
@@ -226,17 +205,35 @@ def read_jsonl(path: Path, skipped: dict | None = None) -> Iterator[dict]:
             try:
                 rec = json.loads(line.decode("utf-8", "replace").lstrip("\ufeff"))
             except (ValueError, RecursionError):
-                rec = None
+                bad()
+                continue
             if isinstance(rec, dict):
                 yield rec
             else:
-                bad()
+                bad(unreadable=False)
 
 
-def load_sessions(path: Path) -> list[dict]:
-    """Normalized sessions, as written by collect_history.py. Parts of a damaged or edited file are left out."""
-    out = []
+@lru_cache(maxsize=None)
+def owner(project, repo: Path) -> str:
+    """Whose session is it: "ok" (started in the repo), "other_project" or "unknown_project"."""
+    if not isinstance(project, str) or not os.path.isabs(project):
+        return "unknown_project"
+    return "ok" if inside(project, repo) else "other_project"
+
+
+def session_digest(s: dict) -> str:
+    """Identifies the exact data a score was computed from."""
+    return hashlib.sha256(json.dumps([s.get("source"), s["session_id"], s.get("tool_version"), s["turns"]], sort_keys=True, default=str).encode()).hexdigest()[:20]
+
+
+def load_sessions(path: Path, repo: Path | None = None) -> list[dict]:
+    """Normalized sessions, as written by collect_history.py. Parts of a damaged or edited file are left out, and
+    with `repo` also sessions that were collected for another one: an output folder can be used twice."""
+    out, foreign = [], 0
     for s in read_jsonl(path):
+        if repo and s.get("collected_for") not in (None, str(repo)):
+            foreign += 1
+            continue
         if not (isinstance(s.get("session_id"), str) and isinstance(s.get("turns"), list) and all(isinstance(t, dict) and t.get("role") for t in s["turns"])):
             continue
         s["usage"] = as_dict(s.get("usage"))
@@ -248,6 +245,8 @@ def load_sessions(path: Path) -> list[dict]:
                     t[key] = [{**x, "stats": as_dict(x.get("stats"))} if key == "tool_results" else x for x in as_list(t[key])
                               if isinstance(x, dict) and isinstance(x.get("id" if key == "tool_calls" else "tool_use_id"), (str, type(None)))]
         out.append(s)
+    if foreign:
+        print(f"[warn] {path} holds {foreign} sessions collected for another folder than {repo}; they are left out. Collect the history again.", file=sys.stderr)
     return out
 
 
@@ -272,16 +271,77 @@ def check_output(d: Path, repo: Path) -> None:
             dirs[:] = [n for n in dirs if n != "snapshot"]  # a copy of the repo: it may hold links, and is only deleted
 
 
+_REPORTS = ("collect-summary.json", "command-families.json", "feedback.json", "gain-estimate.json", "gain-estimate.md", "metrics-compare.json", "metrics-compare.md", "metrics-summary.json",
+            "output-findings.json", "output-findings.md", "reasoning-findings.json", "reasoning-findings.md", "rules.json", "session-scores.json", "sessions.jsonl", "static-findings.json",
+            "static-findings.md", "workspace-findings.json", "workspace-findings.md", "workspace-map.json")
+# Files that hold text from sessions or from the repo. config.json, suppressions.json, labels.csv, pricing.json and
+# changes.jsonl are written for or by the user, who may want to commit them.
+PRIVATE_FILES = (*_REPORTS, "state.json", "LOCK", ".tmp-x", *(f"reports/2026-W01/{n}" for n in (*_REPORTS, "report.md", "cleanup-plan.json", "labels.csv", "pricing.json", ".tmp-x")),
+                 *(f"deep/{n}" for n in ("state.json", "previous-state.json", "findings.json", "REPORT.md", "sessions.jsonl", "running.json", "LOCK", ".tmp-x", "snapshot/AGENTS.md", "snapshot/app/build.gradle.kts")))
+
+
+def check_private(d: Path) -> None:
+    """Stop when git could commit our reports from `d`. Git itself decides: its rules have too many sources
+    (nested files, exceptions, global excludes, files that are already tracked) to be judged from here."""
+    if not any(os.path.lexists(p / ".git") for p in (d, *d.parents)):
+        return
+    fix = "The reports hold session excerpts, so nothing was written. Choose a folder outside the repo with --out, or fix this first: "
+    prefix = git(d, "rev-parse", "--show-prefix")
+    if prefix is None or git(d, "rev-parse", "--is-inside-work-tree") != "true":
+        raise SystemExit(f"Cannot check whether git ignores {d}: git does not accept the repo around it. {fix}run `git status` there to see why.")
+    top = PRIVATE_FILES[:len(_REPORTS) + 1]
+    tracked = [p[len(prefix):] for p in git_paths(d, "ls-files", "-z", "--full-name", "--", f":(top,icase,literal){prefix.rstrip('/')}" if prefix else ":(top)")]  # icase: macOS disks
+    tracked = [p for p in tracked if p.lower() in map(str.lower, top) or p.lower().startswith(("reports/", "deep/"))]
+    if tracked:
+        raise SystemExit(f"{d / tracked[0]} is committed in git, so it is not a result of this tool, or was added by mistake. {fix}remove it with `git rm --cached`.")
+    names = [n.replace("2026-W01", iso_week(_dt.datetime.now(_dt.timezone.utc))) for n in PRIVATE_FILES]
+    asked = "".join(f"{n}\0" for n in names).encode()
+    ignored = {os.fsdecode(p) for p in (git_run(d, "check-ignore", "-z", "--stdin", data=asked) or b"").split(b"\0")}
+    shown = [n for n in names if n not in ignored]
+    if shown:
+        raise SystemExit(f"Git does not ignore {d / shown[0]}{f' and {len(shown) - 1} more output files' if len(shown) > 1 else ''}. {fix}make git ignore the folder, for example with a line `*` at the end of {d / '.gitignore'}.")
+
+
 def out_dir(repo: Path, explicit: str | None = None) -> Path:
-    d = Path(explicit) if explicit else repo / ".harness-audit"
+    """The output folder as an absolute path, made when needed. An existing .gitignore is never changed."""
+    d = Path(os.path.abspath(explicit if explicit else repo / ".harness-audit"))
     check_output(d, repo)
+    new = not d.exists()
     try:
         d.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         raise SystemExit(f"Cannot create the output folder {d}: {e}")
-    if not explicit and "*" not in read_text(d / ".gitignore").split():
-        write_text(d / ".gitignore", "*\n")  # outputs hold real session excerpts; keep them out of commits
+    in_repo = git_run(d, "rev-parse", "--git-dir") is not None
+    if not os.path.lexists(d / ".gitignore") and (not explicit or (new and in_repo and git_run(d, "check-ignore", "-q", "x") is None)):
+        write_text(d / ".gitignore", "*\n")
+    check_private(d)
     return d
+
+
+@contextmanager
+def only_one(folder: Path, what: str):
+    """Exclusive use of an output folder. The lock goes away when the run ends or is interrupted, but not after a
+    crash or SIGKILL; then the message says what to do."""
+    lock, ours, before = folder / "LOCK", False, {}
+    if threading.current_thread() is threading.main_thread():  # without a handler these would end us before the cleanup
+        before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) == signal.SIG_DFL}
+        for s in before:
+            signal.signal(s, lambda *_: sys.exit("interrupted"))
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        ours = True
+        with os.fdopen(fd, "w") as fh:
+            fh.write(f"{_dt.datetime.now().astimezone().isoformat(timespec='seconds')}, process {os.getpid()}\n")
+        yield
+    except FileExistsError:
+        if ours:
+            raise
+        raise SystemExit(f"Another {what} is using {folder} (started {read_text(lock).strip() or 'at an unknown time'}). Wait for it. If that process no longer exists, the run was killed: delete {lock} and start again.")
+    finally:
+        if ours:
+            lock.unlink(missing_ok=True)
+        for s, handler in before.items():
+            signal.signal(s, handler)
 
 
 DEFAULT_CONFIG = {
@@ -310,27 +370,6 @@ def est_tokens(text: str) -> int:
     """Rough token estimate (~4 chars per token for English/code; CJK is denser)."""
     cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
     return int((len(text) - cjk) / 4 + cjk * 0.7)
-
-
-def redact(text) -> str:
-    """Replace secrets, and half characters that cannot be written as UTF-8. Always redact before cutting."""
-    text = _SURROGATE_RE.sub("\ufffd", text) if isinstance(text, str) else ""
-    text = SECRET_RE.sub(lambda m: "[REDACTED]" + "\n" * m[0].count("\n"), text)
-    if _NAMED_HINT.search(text):
-        for rx, new in _NAMED:
-            text = rx.sub(new, text)
-    return text
-
-
-def redact_all(value, name: str = ""):
-    """redact() for every string of a JSON value. A string stored under a secret name is a secret."""
-    if isinstance(value, str):
-        return "[REDACTED]" if value and SECRET_NAME_RE.search(name) else redact(value)
-    if isinstance(value, dict):
-        return {redact(str(k)): redact_all(v, str(k)) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [redact_all(v, name) for v in value]
-    return value
 
 
 def clip(text: str, n: int = 240) -> str:
@@ -408,7 +447,7 @@ def instruction_files(repo: Path) -> list[Path]:
             found.update(repo.glob(pattern))
     real: dict[Path, Path] = {}
     for p in sorted(found, key=lambda p: (p.is_symlink(), p)):
-        if inside(p, repo) and p.is_file():
+        if inside(p, repo) and os.path.isfile(p):  # Path.is_file() raises on a link to an over-long name
             real.setdefault(p.resolve(), p)
     return sorted(real.values())
 
