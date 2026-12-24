@@ -159,6 +159,9 @@ def f05_distinct_sessions(b: Box):
     s = collected(b)
     b.check("equal time, text and gateway id, but other record ids: two sessions", {k: v["usage"]["output"] for k, v in s.items()} == {"s0": 5, "s1": 6}, s.keys())
     for i in range(2):
+        b.session(f"s{i}", [{**reply(f"s{i}", "chatcmpl-0", b.repo, text="OK", out=5), "uuid": f"uid-{i}"}])
+    b.check("also with equal usage", len(collected(b)) == 2)
+    for i in range(2):
         rec = reply(f"s{i}", "chatcmpl-0", b.repo, text="OK", out=5 + i)
         del rec["uuid"]
         b.session(f"s{i}", [rec])

@@ -269,6 +269,7 @@ def a_git_must_ignore(b: Box):
         "everything re-included": ({".gitignore": "*\n!*\n!*/\n"}, False),
         "exception below": ({".gitignore": "*\n!deep\n", "deep/.gitignore": "!*\n"}, False),
         "exception for this week": ({".gitignore": "*\n!reports\n", "reports/.gitignore": f"*\n!{iso_week(NOW)}\n!report.md\n"}, False),
+        "exception for this week, in one file": ({".gitignore": f"*\n!reports\n!reports/{iso_week(NOW)}\n!reports/{iso_week(NOW)}/report.md\n"}, False),
         "committed report": ({".gitignore": "*\n", "sessions.jsonl": "{}\n"}, False),
         "committed deep state": ({".gitignore": "*\n", "deep/state.json": "{}"}, False),
         "own settings committed": ({".gitignore": "*\n!config.json\n!suppressions.json\n", "config.json": "{}", "suppressions.json": "[]", "labels.csv": "session_id,success\n"}, True)}
@@ -352,7 +353,7 @@ def a_one_weekly_run(b: Box):
 def b_settings_reach_git(b: Box):
     """Several settings cover each other, so a program that does not start proves little. Ask git what it sees."""
     from hx_common import git
-    b.commit({"AGENTS.md": RULES, "a.kt": "x\n", ".gitattributes": "*.kt filter=plain\n"})
+    b.commit({"AGENTS.md": RULES, "a.kt": "1\n", ".gitattributes": "*.kt filter=plain\n"})
     mark = b.tmp / "marks/run"
     evil = b.tmp / "evil.sh"
     evil.write_text(f"#!/bin/sh\ntouch '{mark}'\ncat\n")
@@ -361,7 +362,8 @@ def b_settings_reach_git(b: Box):
         b.git("config", k, "always" if k == "protocol.allow" else evil)
     got = {k: git(b.repo, "config", "--get", k) for k in ("core.hooksPath", "core.fsmonitor", "gpg.program", "core.sshCommand", "protocol.allow", "safe.bareRepository")}
     b.check("our settings win over the repo's", got == {"core.hooksPath": "/dev/null", "core.fsmonitor": "", "gpg.program": "false", "core.sshCommand": "false", "protocol.allow": "never", "safe.bareRepository": "explicit"}, got)
-    (b.repo / "a.kt").write_text("changed\n")
+    (b.repo / "a.kt").write_text("2\n")  # the same size, so git has to read it, and would filter it first
+    os.utime(b.repo / "a.kt", (1, 1))
     (b.tmp / "ask.py").write_text(f"""import sys
 sys.path.insert(0, {str(HERE)!r})
 from pathlib import Path
@@ -547,8 +549,13 @@ def d_foreign_git_indirect(b: Box):
                 b.write({"objects/info/alternates": "../../../private/.git/objects\n"}, evil / ".git")
             else:
                 for d in (b.tmp / "private/.git/objects").glob("??"):
-                    if not (evil / ".git/objects" / d.name).exists():
-                        (evil / ".git/objects" / d.name).symlink_to(d)
+                    mine = evil / ".git/objects" / d.name
+                    if not mine.exists():
+                        mine.symlink_to(d)
+                    else:  # both repos have an object whose id starts like this
+                        for x in d.iterdir():
+                            if not (mine / x.name).exists():
+                                (mine / x.name).symlink_to(x)
         r = b.deep("plan", repo=repo)
         b.check(f"git data of another repo is refused ({kind})", r.returncode and re.search("belongs to another|borrows files from another|git does not accept the repo", r.stderr) and not holding(evil, "PRIVATE-MARKER"), r.stderr[-300:])
     b.git("clone", "-q", "--shared", b.tmp / "private", b.tmp / "shared", cwd=b.tmp)
@@ -1096,7 +1103,7 @@ def m_high_findings(b: Box):
     b.check("every high finding is in the report", len(high) >= 5 and all(re.search(rf"\[high.*{f['id']} ", top) for f in high), sorted({f["id"] for f in high}))
     m = re.search(r"Showing (\d+) of (\d+)", top)
     b.check("the report says how many are not shown", m and int(m[1]) < int(m[2]) and int(m[2]) == len(b.ids()), m and m[0])
-    b.write({".harness-audit/suppressions.json": [{"id": "S01", "reason": "looks fine"}, {"id": "A01"}]})
+    b.write({".harness-audit/suppressions.json": [{"id": "S01", "reason": "looks fine"}, {"id": "A01"}, {"id": "U20", "file": None}, {"file": "AGENTS.md"}]})
     b.weekly()
     text = b.report()
     b.check("suppressed findings are counted and high ones listed", re.search(r"suppressions\.json hides 41 ", text) and re.search(r"S01[^\n]*\n[^\n]*looks fine", text), re.findall(r".*suppress.*", text))

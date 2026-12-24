@@ -20,7 +20,7 @@ def main() -> int:
     good = {"id": "U09", "severity": "medium", "title": M, "file": f"{M}/a.md", "line": 3, "evidence": M, "fix": M, "scope": M, "data": {"command": M}}
     bad = {**good, "id": M, "severity": M}
     for name in ("static", "reasoning", "output"):
-        (d / f"{name}-findings.json").write_text(json.dumps({"repo": M, "findings": [good, bad]}))
+        (d / f"{name}-findings.json").write_text(json.dumps({"repo": M, "findings": [good, bad, {**good, "id": M}]}))
     (d / "command-families.json").write_text(json.dumps({"families": [
         {"family": M, "kind": M, "calls": 4, "tokens_p95": 9000, "noise_mean": M, "examples": [{"tail": M}], "top_commands": [[M, 4]]}]}))
     (d / "sessions.jsonl").write_text(json.dumps({"session_id": M, "source": M, "project": M, "title": M, "primary_model": f"{M}/deepseek-x",
@@ -35,7 +35,7 @@ def main() -> int:
         "valid findings counted": res["findings_by_check"] == {"U09": {"medium": 3}},
         "model reduced to family": res["sessions"]["by_model_family"] == {"deepseek": 1},
         "valid verdicts kept": len(res["reviews"]) == 2,
-        "invalid values dropped and counted": res["dropped_values"] == 5,
+        "invalid values dropped and counted": res["dropped_values"] == 8,
     }
     for name, ok in checks.items():
         print(("PASS " if ok else "FAIL ") + name)
