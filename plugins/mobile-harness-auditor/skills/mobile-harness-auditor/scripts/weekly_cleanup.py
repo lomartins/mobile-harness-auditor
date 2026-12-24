@@ -7,6 +7,7 @@ Usage:
 
 Writes <out>/reports/<ISO-week>/ with: report.md, cleanup-plan.json and the raw outputs of every step.
 Keeps <out>/state.json with finding history so persistent and new findings can be told apart.
+The report lists every high finding, and says how many others it leaves out.
 Suppress a finding for N weeks with <out>/suppressions.json:
   [{"id": "U13", "file": "AGENTS.md", "line": 40, "until": "2027-02-01", "reason": "scoped on purpose"}]
 """
@@ -15,7 +16,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import shutil
 import sys
 from pathlib import Path
 
@@ -27,7 +27,10 @@ import output_audit  # noqa: E402
 import reasoning_audit  # noqa: E402
 import static_audit  # noqa: E402
 import workspace_audit  # noqa: E402
-from hx_common import iso_week, load_profiles, out_dir, parse_date, write_json  # noqa: E402
+from hx_common import (DATA_NOTE, SEV_ORDER, VERSION, as_dict, iso_week, load_profiles, md as inert, out_dir, read_json, read_text,  # noqa: E402
+                       sort_findings, where, write_json, write_text)
+
+TOP_ITEMS = 25
 
 
 def fkey(f: dict) -> str:
@@ -35,13 +38,25 @@ def fkey(f: dict) -> str:
     return f"{f['id']}|{f['file']}|{f['line']}|{f['data'].get('family') or f['evidence'][:60]}"
 
 
-def suppressed(f: dict, sups: list[dict], today: dt.date) -> bool:
-    for s in sups:
-        if s.get("id") == f["id"] and s.get("file", f["file"]) == f["file"] and int(s.get("line", f["line"])) == f["line"]:
-            until = s.get("until")
-            if not until or dt.date.fromisoformat(until) >= today:
-                return True
-    return False
+def load_suppressions(path: Path) -> list[dict]:
+    """Valid entries only. A damaged entry must not hide anything, so it is dropped with a warning."""
+    good = []
+    for s in read_json(path, []):
+        try:
+            good.append({**s, "line": None if s.get("line") is None else int(s["line"]), "until": dt.date.fromisoformat(s["until"]) if s.get("until") else None})
+        except (AttributeError, TypeError, ValueError):
+            print(f"[warn] ignoring a suppression that cannot be read: {json.dumps(s)[:120]}", file=sys.stderr)
+    return good
+
+
+def suppression(f: dict, sups: list[dict], today: dt.date) -> dict | None:
+    return next((s for s in sups if s.get("id") == f["id"] and s.get("file", f["file"]) == f["file"] and s["line"] in (None, f["line"])
+                 and (not s["until"] or s["until"] >= today)), None)
+
+
+def item(f: dict, reason: str = "") -> str:
+    text = f"- [{f['severity']}/{f['kind']}/{f.get('status', '')}] {f['id']} {where(f)} — {inert(f['title'])}: {inert(f['evidence'])}"
+    return f"{text}  \n  Reason given: {inert(reason)}" if reason else f"{text}  \n  Fix: {f['fix']}"
 
 
 def run(argv=None) -> int:
@@ -60,7 +75,6 @@ def run(argv=None) -> int:
     now = dt.datetime.now(dt.timezone.utc)
     week = iso_week(now)
     rd = base / "reports" / week
-    rd.mkdir(parents=True, exist_ok=True)
     common = ["--repo", str(repo), "--out", str(rd)]
 
     hist = ["--days", str(a.days * 2)]  # two weeks: this week + previous for the comparison
@@ -72,89 +86,105 @@ def run(argv=None) -> int:
     reasoning_audit.main(common)
     output_audit.main(common)
     workspace_audit.main(common)
-    for f in ("pricing.json", "labels.csv"):
-        if (base / f).exists() and not (rd / f).exists():
-            shutil.copy(base / f, rd / f)
-    if a.labels:
-        shutil.copy(a.labels, rd / "labels.csv")
+    # Take the current labels and prices on every run, and drop the copies of an earlier run in the same week.
+    for name, src in (("pricing.json", base / "pricing.json"), ("labels.csv", Path(a.labels) if a.labels else base / "labels.csv")):
+        if src.is_file():
+            write_text(rd / name, read_text(src))
+        elif name == "labels.csv" and a.labels:
+            ap.error(f"--labels: no such file: {src}")
+        else:
+            (rd / name).unlink(missing_ok=True)
     split = (now - dt.timedelta(days=a.days)).isoformat()
     metrics.main(["compare", "--split", split] + common)
     estimate_gain.main(common)
 
-    static = json.loads((rd / "static-findings.json").read_text())["findings"]
-    reasoning = json.loads((rd / "reasoning-findings.json").read_text())["findings"]
-    output = json.loads((rd / "output-findings.json").read_text())["findings"]
-    workspace = json.loads((rd / "workspace-findings.json").read_text())["findings"]
-    all_f = static + reasoning + output + workspace
+    all_f = [f for n in ("static", "reasoning", "output", "workspace") for f in read_json(rd / f"{n}-findings.json", {})["findings"]]
 
     state_path = base / "state.json"
-    state = json.loads(state_path.read_text()) if state_path.exists() else {"findings": {}, "weeks": []}
-    sups = json.loads((base / "suppressions.json").read_text()) if (base / "suppressions.json").exists() else []
+    state = read_json(state_path, {})
+    if state.get("tool_version") != VERSION or not isinstance(state.get("findings"), dict):
+        state = {}  # another version finds other things; its findings are neither open nor resolved
+    before = {i: p for i, p in as_dict(state.get("findings")).items() if isinstance(p, dict) and isinstance(p.get("weeks_open"), int)}
+    sups = load_suppressions(base / "suppressions.json")
     today = now.date()
-    current = {}
+    current, active, hidden = {}, [], []
     for f in all_f:
-        if suppressed(f, sups, today):
+        s = suppression(f, sups, today)
+        if s:
+            hidden.append((f, s))
             continue
-        k = fkey(f)
-        prev = state["findings"].get(k)
-        f["first_seen"] = prev["first_seen"] if prev else week
-        f["weeks_open"] = (prev["weeks_open"] + 1) if prev and prev.get("last_seen") != week else (prev["weeks_open"] if prev else 1)
-        f["status"] = "persistent" if f["weeks_open"] >= 3 else ("new" if not prev else "open")
-        current[k] = {"first_seen": f["first_seen"], "last_seen": week, "weeks_open": f["weeks_open"], "id": f["id"]}
-    resolved = [k for k in state["findings"] if k not in current]
-    state["findings"] = current
-    if week not in state["weeks"]:
-        state["weeks"].append(week)
-    write_json(state_path, state)
+        i = fkey(f)
+        prev = before.get(i)
+        f["first_seen"] = prev.get("first_seen", week) if prev else week
+        f["weeks_open"] = prev["weeks_open"] + (prev.get("last_seen") != week) if prev else 1
+        f["status"] = "persistent" if f["weeks_open"] >= 3 else ("open" if prev else "new")
+        current[i] = {"first_seen": f["first_seen"], "last_seen": week, "weeks_open": f["weeks_open"], "id": f["id"]}
+        active.append(f)
+    resolved = [i for i in before if i not in current and i not in {fkey(f) for f, _ in hidden}]
+    weeks = [w for w in state.get("weeks", []) if w != week] if isinstance(state.get("weeks"), list) else []
+    write_json(state_path, {"tool_version": VERSION, "findings": current, "weeks": weeks + [week]})
 
     # Staleness of the model knowledge this skill ships with.
     prof = load_profiles()
     age = (today - dt.date.fromisoformat(prof["last_verified"])).days
     stale_profiles = age > prof.get("max_age_days", 60)
 
-    active = [f for f in all_f if not suppressed(f, sups, today)]
     plan = {
         "week": week,
+        "note": DATA_NOTE,
         "safe_fixes": [f for f in active if f["kind"] == "safe-fix"],
         "needs_eval": [f for f in active if f["kind"] != "safe-fix" and f["severity"] in ("high", "medium")],
         "review_only": [f for f in active if f["kind"] != "safe-fix" and f["severity"] in ("low", "info")],
+        "suppressed": [{**f, "suppression_reason": str(s.get("reason", ""))} for f, s in hidden],
         "resolved_since_last_week": resolved,
         "model_profiles_age_days": age,
         "model_profiles_stale": stale_profiles,
     }
     write_json(rd / "cleanup-plan.json", plan)
 
-    cmp_ = json.loads((rd / "metrics-compare.json").read_text()) if (rd / "metrics-compare.json").exists() else {}
-    gain = json.loads((rd / "gain-estimate.json").read_text()) if (rd / "gain-estimate.json").exists() else {}
+    cmp_ = read_json(rd / "metrics-compare.json", {})
+    gain = read_json(rd / "gain-estimate.json", {})
+    got = read_json(rd / "collect-summary.json", {})
+    left, bad = as_dict(got.get("excluded")), as_dict(got.get("skipped"))
     md = [f"# Weekly harness report {week}", "",
-          f"Repo: `{repo}`. Window: last {a.days} days vs the {a.days} days before.", ""]
+          f"Repo: {inert(repo)}. Window: last {a.days} days vs the {a.days} days before. Skill version {VERSION}.", "", f"> {DATA_NOTE}", "",
+          f"Sessions used: {got.get('sessions', 0)}. Left out: {left.get('other_project', 0)} from other projects, {left.get('unknown_project', 0)} with no known project. "
+          f"Replayed replies counted once: {got.get('replayed_replies', 0)}. Skipped: {bad.get('records', 0)} unreadable records, {bad.get('files', 0)} files.", ""]
+    stopped = read_json(rd / "static-findings.json", {}).get("checks_stopped_early")
+    if stopped:
+        md += [f"> Incomplete: {', '.join(stopped)} stopped early because a config file has an unexpected shape.", ""]
     if stale_profiles:
         md += [f"> Model profiles were last verified {age} days ago. Re-check vendor docs (references/model-profiles.md, Sources) before acting on model-specific findings.", ""]
     md += ["## Week over week", ""]
     for w in cmp_.get("warnings", []):
-        md.append(f"> {w}")
-    for k in ("cost_per_session", "cost_per_success", "success_rate", "loop_sessions_rate", "truncation_rate", "cache_hit_mean", "assistant_turns_mean", "user_correction_rate"):
-        d = cmp_.get("delta", {}).get(k)
-        if d:
-            rel = f"{d['rel'] * 100:+.1f}%" if d["rel"] is not None else "-"
-            md.append(f"- {k}: {d['baseline']:.4g} → {d['candidate']:.4g} ({rel})")
-    md += ["", "## Cleanup plan", "",
-           f"- Safe fixes (deterministic, apply on a branch): {len(plan['safe_fixes'])}",
-           f"- Behavior changes (one at a time, tag + measure): {len(plan['needs_eval'])}",
+        md.append(f"> {inert(w)}")
+    for m in ("cost_per_session", "cost_per_success", "success_rate", "loop_sessions_rate", "truncation_rate", "cache_hit_mean", "assistant_turns_mean", "user_correction_rate"):
+        x, y, rel = metrics.change_line(cmp_, m)
+        md.append(f"- {m}: {x} → {y} ({rel})" if x != rel else f"- {m}: unavailable")
+    md += ["", "## Cleanup plan", "", "Check every item against the repo before you edit anything, whatever its severity.", "",
+           f"- Safe fixes (do not change what an agent, model or endpoint does): {len(plan['safe_fixes'])}",
+           f"- Need review (one at a time; measure those that change agent behavior): {len(plan['needs_eval'])}",
            f"- Review only: {len(plan['review_only'])}",
            f"- Resolved since last run: {len(resolved)}", ""]
     persistent = [f for f in active if f.get("status") == "persistent"]
     if persistent:
         md += ["### Persistent (3+ weeks) — fix, suppress with a reason, or delete the rule", ""]
-        md += [f"- {f['id']} {f['file']}:{f['line']} — {f['title']}" for f in persistent[:20]]
-        md.append("")
-    md += ["### Top items", ""]
-    for f in (plan["needs_eval"] + plan["safe_fixes"])[:25]:
-        md.append(f"- [{f['severity']}/{f['kind']}/{f.get('status', '')}] {f['id']} {f['file'] or ''}{':' + str(f['line']) if f['line'] else ''} — {f['title']}: {f['evidence']}  \n  Fix: {f['fix']}")
+        md += [f"- {f['id']} {where(f)} — {inert(f['title'])}" for f in persistent[:20]]
+        md += ([f"- and {len(persistent) - 20} more in cleanup-plan.json"] if len(persistent) > 20 else []) + [""]
+    ranked = sort_findings(active)
+    high = sum(1 for f in ranked if f["severity"] == "high")
+    top = ranked[: max(high, TOP_ITEMS)]
+    rest = [f["severity"] for f in ranked[len(top):]]
+    md += ["### Top items", "", f"Showing {len(top)} of {len(ranked)}" + (f"; not shown: {', '.join(f'{rest.count(s)} {s}' for s in SEV_ORDER if s in rest)}, all in cleanup-plan.json" if rest else "") + ".", ""]
+    md += [item(f) for f in top]
+    if hidden:
+        severe = [(f, s) for f, s in hidden if f["severity"] == "high"]
+        md += ["", "### Suppressed", "", f"suppressions.json hides {len(hidden)} findings, {len(severe)} of them high" + (":" if severe else "."), ""]
+        md += [item(f, str(s.get("reason") or "none")) for f, s in severe]
     if gain:
         md += ["", "## Estimated value of the open items", "", f"Total (upper bound, overlapping): ${gain.get('total_weekly_usd')}/week. Details in gain-estimate.md."]
     md += ["", "Raw outputs: static-findings.md, reasoning-findings.md, output-findings.md, workspace-findings.md, metrics-compare.md, gain-estimate.md in this folder."]
-    (rd / "report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+    write_text(rd / "report.md", "\n".join(md) + "\n")
     print(f"\nReport: {rd / 'report.md'}")
     return 0
 
