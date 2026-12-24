@@ -35,7 +35,7 @@ A trust and safety release. The only new options are `--samples` and `--no-sampl
 
 ### Your files
 
-- Files that you wrote or name as input are never deleted or replaced, whatever they are called. `--outfile` and the feedback export refuse to replace a file that they did not make.
+- `config.json`, `labels.csv`, `pricing.json` and `suppressions.json` are only read, and `changes.jsonl` only grows. A file that you name as input is never deleted or replaced, whatever it is called. `--outfile`, the feedback export's `--out` and the deep audit's copy refuse to replace something that they did not make.
 
 ### Fixed numbers
 

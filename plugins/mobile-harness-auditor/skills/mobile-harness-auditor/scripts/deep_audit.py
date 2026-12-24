@@ -304,7 +304,7 @@ def snapshot(root: Path, od: Path) -> dict:
             commits[name] = commit.decode().strip()
     if not commits:
         raise SystemExit("No git repo with a commit found under --repo. The deep audit reads committed files.")
-    if snap.is_dir() and not (od / "state.json").exists():
+    if os.path.lexists(snap) and not (od / "state.json").exists():
         raise SystemExit(f"{snap} exists, but nothing shows that it is a copy made by this tool, so it is not replaced. Move or delete it, or choose another folder with --out.")
     if not (od / "state.json").exists():
         write_text(od / "state.json", "{}")  # from now on the copy is ours, also when we are killed

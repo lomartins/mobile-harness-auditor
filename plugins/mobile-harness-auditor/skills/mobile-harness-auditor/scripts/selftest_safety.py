@@ -352,6 +352,8 @@ def a_inputs_stay(b: Box):
     b.write({"deep/snapshot/mine.txt": "mine"}, b.tmp / "own")
     r = b.deep("plan", "--out", b.tmp / "own")
     b.check("a folder named snapshot that is not our copy stays", r.returncode and "Traceback" not in r.stderr and (b.tmp / "own/deep/snapshot/mine.txt").exists(), r.stderr[-200:])
+    b.write({"deep/snapshot": "mine"}, b.tmp / "own2")
+    b.check("nor is a file with that name deleted", b.deep("plan", "--out", b.tmp / "own2").returncode and (b.tmp / "own2/deep/snapshot").read_text() == "mine")
     # An input under the name of an output: the run stops, the file stays.
     for script, option, name, *more in (("metrics", "--labels", "metrics-compare.md", "compare", "--split", ts(3)), ("metrics", "--pricing", "metrics-summary.json", "summary"), ("estimate_gain", "--labels", "gain-estimate.md"),
                                         ("reasoning_audit", "--sessions", "session-scores.json"), ("reasoning_audit", "--rules", "reasoning-findings.json"), ("output_audit", "--sessions", "output-findings.json"),
