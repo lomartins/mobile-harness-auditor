@@ -29,7 +29,8 @@ else:
         return {{"category": "build", "title": title, "claim": "c", "impact": impact, "likelihood": 4, "confidence": "high",
                 "evidence": [{{"path": "liba/gradle.properties", "line_start": line, "line_end": line, "quote": quote}}],
                 "fix": {{"action": "a", "effort": "S", "verify": "v"}}}}
-    out = {{"checklist": [], "signals": ["weak"], "findings": [f("real", "org.gradle.daemon=false", 9, 4), f("minor", "android.useAndroidX=true", 1, 1), f("invented", "not in file", 1, 4)]}}
+    items = [{{"item": int(n), "result": "clean"}} for n in re.findall(r"^(\d+)\. ", p, re.M)]
+    out = {{"checklist": items, "signals": ["weak"], "findings": [f("real", "org.gradle.daemon=false", 9, 4), f("minor", "android.useAndroidX=true", 1, 1), f("invented", "not in file", 1, 4)]}}
 print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.01, "structured_output": out}}))
 '''
 
