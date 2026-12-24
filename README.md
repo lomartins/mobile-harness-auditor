@@ -162,11 +162,18 @@ Start with a three-unit pilot to see the real cost on your project. The skill as
 This is an early release. What to expect:
 
 - The self-tests use synthetic projects and make no model calls.
-- The deep audit has completed a small live run with Claude. That run used version 0.1.0; the orchestrator changed in 0.1.1 and has only been tested with a simulated engine. The OpenCode engine has not been tested live, and OpenCode can load and run plugins of the audited project, so it needs an explicit flag: use it only on projects you trust.
+- The deep audit has completed small live pilots with Claude on a sample project, not a full run on a large one. The OpenCode engine has not been tested live, and OpenCode can load and run plugins of the audited project, so it needs an explicit flag: use it only on projects you trust.
 - **Planned for 0.2:** a before/after comparison that says whether a change helped, after it has been validated with real data. This version makes no such claim.
 - Costs, tokens and loop rates are shown as unavailable when part of the data is missing, so incomplete history gives fewer numbers.
 - Text checks, such as contradictions, duplicates and vague wording, produce false positives. That is why an agent reviews them before you see the result.
 - The estimates in `gain-estimate.md` are rough priors for choosing what to fix first. They are not results.
+
+### Known issues in 0.1.1
+
+A fix for both is ready and will ship in 0.1.2.
+
+- **OpenCode output from another folder.** If an OpenCode session that started in the audited folder ran a command in another folder (the shell tool's `workdir`), a deep audit with `--samples` can send that command's output to the model. Until 0.1.2, do not use `--samples` with OpenCode history that touches projects you must keep apart. Without `--samples`, no command output is sent.
+- **Cost too low.** If a background subagent was still replying when Claude Code last recorded the cost of a session, that cost can miss part of the reply and still be shown as complete. A cost you enter in `labels.csv` is not affected.
 
 ## Contributing
 

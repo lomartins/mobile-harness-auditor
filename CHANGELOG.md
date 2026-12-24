@@ -4,6 +4,8 @@
 
 A trust and safety release. The only new options are `--samples` and `--no-samples` of the deep audit. Do not use 0.1.0.
 
+Two known issues remain: see [Status](README.md#known-issues-in-011) in the README.
+
 ### Upgrade
 
 1. Save the files you wrote yourself from old `.harness-audit/` folders: `config.json`, `labels.csv`, `pricing.json`, `changes.jsonl` and `suppressions.json`, also from the `reports/` folders below.
