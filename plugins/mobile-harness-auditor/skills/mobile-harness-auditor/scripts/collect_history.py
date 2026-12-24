@@ -22,12 +22,11 @@ import re
 import sqlite3
 import sys
 from collections import Counter
-from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import (VERSION, as_dict, as_list, inside, number, out_dir, output_stats, parse_date, read_jsonl, read_text, redact,  # noqa: E402
+from hx_common import (VERSION, as_dict, as_list, known, out_dir, output_stats, owner, parse_date, read_jsonl, read_text, redact,  # noqa: E402
                        redact_all, write_json, write_text)
 
 TEXT_LIMIT = 4000
@@ -35,6 +34,7 @@ VALUE_LIMIT = 600  # one value of a tool input
 COMMAND_LIMIT = 4000
 INPUT_LIMIT = 12000  # one whole tool input
 UNIQUE_ID_RE = re.compile(r"(msg|toolu)_[0-9A-Za-z]{20,}")
+USAGE_KEYS = ("input", "output", "reasoning", "cache_read", "cache_write")
 FIRST_KEYS = ("command", "cmd", "file_path", "filePath", "path", "file", "old_string", "new_string", "oldString", "newString")
 
 
@@ -43,10 +43,20 @@ class Stats:
 
     def __init__(self):
         self.skipped, self.excluded, self.replayed = Counter(), Counter(), 0
+        self.lost_subagents: Counter = Counter()  # parent session id -> subagent sessions that were left out
 
 
 def _str(v) -> str | None:
     return v if isinstance(v, str) and v else None
+
+
+def _name(v) -> str | None:
+    """A short field such as a model or tool name. It is stored like any other text, so it is redacted too."""
+    return _clip(v, 200) if _str(v) else None
+
+
+def _time(v):
+    return v if parse_date(v) else None
 
 
 def _clip(s: str, n: int) -> str:
@@ -86,8 +96,9 @@ def _tool_input(v) -> str:
     return json.dumps(out, ensure_ascii=False)
 
 
-def _usage(inp=0, out=0, reasoning=0, cache_read=0, cache_write=0) -> dict:
-    return {k: int(number(v)) for k, v in (("input", inp), ("output", out), ("reasoning", reasoning), ("cache_read", cache_read), ("cache_write", cache_write))}
+def _usage(*values) -> dict:
+    """Token counts in the order of USAGE_KEYS. A count that is missing or odd is left out: it is unknown, not zero."""
+    return {k: int(v) for k, v in zip(USAGE_KEYS, values) if known(v) is not None}
 
 
 def _result(call_id, full: str, is_error: bool, seconds) -> dict:
@@ -96,19 +107,12 @@ def _result(call_id, full: str, is_error: bool, seconds) -> dict:
             "duration_s": round(seconds, 1) if seconds is not None else None}
 
 
-@lru_cache(maxsize=None)
-def _owner(project, repo: Path) -> str:
-    """Whose session is it: "ok" (started in the repo), "other_project" or "unknown_project"."""
-    if not isinstance(project, str) or not os.path.isabs(project):
-        return "unknown_project"
-    return "ok" if inside(project, repo) else "other_project"
-
-
-def in_scope(project, repo: Path | None, st: Stats) -> bool:
+def in_scope(project, repo: Path | None, st: Stats, parent=None) -> bool:
     """The same rule for every history source. Sessions of unknown origin are left out."""
-    who = _owner(_str(project), repo) if repo else "ok"
+    who = owner(_str(project), repo) if repo else "ok"
     if who != "ok":
         st.excluded[who] += 1
+        st.lost_subagents[_str(parent)] += 1
     return who == "ok"
 
 
@@ -121,74 +125,104 @@ def _claude_tool_result_text(block: dict) -> str:
 
 
 def parse_claude_file(path: Path, st: Stats) -> dict | None:
+    """One file as a session. Besides turns, `turns` holds markers for recorded cost totals and for damage, at their
+    place in the file: a total covers only what comes before it."""
     sess = {"source": "claude-code", "session_id": path.stem, "file": str(path), "project": None, "parent_id": None,
             "harness_version": None, "turns": [], "cost_recorded": None, "is_subagent_file": "subagents" in path.parts}
-    replies: dict = {}
-    call_ts: dict = {}
-    for d in read_jsonl(path, st.skipped):
+    turns, replies, call_ts, skipped, seen = sess["turns"], {}, {}, Counter(), 0
+    for d in read_jsonl(path, skipped):
+        if skipped["unreadable"] > seen:
+            seen = skipped["unreadable"]
+            turns.append({"role": "damage"})
         try:
             sess["project"] = sess["project"] or _str(d.get("cwd"))
-            sess["harness_version"] = sess["harness_version"] or _str(d.get("version"))
+            sess["harness_version"] = sess["harness_version"] or _name(d.get("version"))
             if _str(d.get("sessionId")):
                 sess["session_id"] = f"{d['sessionId']}:{path.stem}" if sess["is_subagent_file"] else d["sessionId"]
                 sess["parent_id"] = d["sessionId"] if sess["is_subagent_file"] else None
-            odd = False
-            if d.get("type") == "cost-state":
-                cost = d.get("totalCostUSD")
-                if number(cost) == cost:
-                    sess["turns"].append({"role": "cost", "total": float(cost)})
-                odd = number(cost) != cost
-            elif d.get("type") == "assistant":
-                odd = _claude_reply(d, sess["turns"], replies, call_ts)
-            elif d.get("type") == "user":
-                odd = _claude_user(d, sess["turns"], call_ts)
-            st.skipped["records"] += odd
+            kind = d.get("type")
+            good = True
+            if kind == "cost-state":
+                good = known(d.get("totalCostUSD")) is not None
+                turns.append({"role": "cost", "total": float(d["totalCostUSD"])} if good else {"role": "damage"})
+            elif kind == "assistant":
+                good = _claude_reply(d, turns, replies, call_ts, skipped)
+                if not good:
+                    turns.append({"role": "damage"})
+            elif kind == "user":
+                good = _claude_user(d, turns, call_ts, skipped)
+            skipped["records"] += not good
         except Exception as e:  # one odd record must not cost the rest of the history
-            st.skipped["records"] += 1
+            skipped["records"] += 1
+            turns.append({"role": "damage"})
             print(f"[warn] {path.name}: skipped a record ({type(e).__name__})", file=sys.stderr)
-    return sess if any(t["role"] != "cost" for t in sess["turns"]) else None
+    if skipped["unreadable"] > seen:
+        turns.append({"role": "damage"})
+    st.skipped.update({k: n for k, n in skipped.items() if k != "unreadable"})
+    return sess if any(t["role"] not in MARKERS for t in turns) else None
 
 
-def _claude_reply(d: dict, turns: list, replies: dict, call_ts: dict) -> bool:
-    """One streamed piece of a reply. Pieces share the message id; the last one carries the final usage."""
-    m, u = as_dict(d.get("message")), as_dict(as_dict(d.get("message")).get("usage"))
+MARKERS = ("cost", "damage")
+
+
+def _blocks(content, skipped: Counter) -> list[dict] | None:
+    """Content blocks of a message; None when the message cannot be used at all."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        return None
+    blocks = [b for b in content if isinstance(b, dict)]
+    skipped["parts"] += len(content) - len(blocks)
+    return blocks if blocks or not content else None
+
+
+def _claude_reply(d: dict, turns: list, replies: dict, call_ts: dict, skipped: Counter) -> bool:
+    """One streamed piece of a reply. Pieces share the message id; the last one carries the final usage.
+    Returns False, and changes nothing, when the record is not usable."""
+    m = as_dict(d.get("message"))
+    blocks = _blocks(m.get("content", []), skipped) if m else None
+    if blocks is None:
+        return False
+    u = as_dict(m.get("usage"))
+    usage = _usage(u.get("input_tokens"), u.get("output_tokens"), as_dict(u.get("output_tokens_details")).get("thinking_tokens"),
+                   u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"))
+    texts, thoughts, calls, error = [], [], [], "api_error" if d.get("isApiErrorMessage") else None
+    for b in blocks:
+        bt = b.get("type")
+        if bt == "text" and _str(b.get("text")):
+            texts.append(b["text"])
+            if b["text"].startswith("API Error"):
+                error = _clip(b["text"], 200)
+        elif bt == "thinking" and _str(b.get("thinking")):
+            thoughts.append(b["thinking"])
+        elif bt == "tool_use":
+            calls.append({"id": _str(b.get("id")), "name": _name(b.get("name")) or "", "input": _tool_input(b.get("input"))})
     key = (_str(m.get("id")) or _str(d.get("requestId")) or _str(d.get("uuid")) or len(turns), _str(d.get("requestId")))
     a = replies.get(key)
     if a is None:
-        a = replies[key] = {"role": "assistant", "ts": d.get("timestamp"), "model": _str(m.get("model")), "requested_model": _str(d.get("requestedModel")), "effort": _str(d.get("effort")),
-                            "is_sidechain": bool(d.get("isSidechain")), "text": "", "reasoning": "", "tool_calls": [], "stop_reason": None, "error": None, "usage": _usage(),
+        a = replies[key] = {"role": "assistant", "ts": _time(d.get("timestamp")), "model": _name(m.get("model")), "requested_model": _name(d.get("requestedModel")), "effort": _name(d.get("effort")),
+                            "is_sidechain": bool(d.get("isSidechain")), "text": "", "reasoning": "", "tool_calls": [], "stop_reason": None, "error": None, "usage": {},
                             "_id": key, "_uuids": set(), "_text": [], "_reasoning": []}
         turns.append(a)
     if _str(d.get("uuid")):
         a["_uuids"].add(d["uuid"])
-    if number(u.get("output_tokens")) >= a["usage"]["output"] and u:
-        a["usage"] = _usage(u.get("input_tokens"), u.get("output_tokens"), as_dict(u.get("output_tokens_details")).get("thinking_tokens"),
-                            u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens"))
-    a["stop_reason"] = _str(m.get("stop_reason")) or a["stop_reason"]
-    if d.get("isApiErrorMessage"):
-        a["error"] = a["error"] or "api_error"
-    c = m.get("content")
-    blocks = [{"type": "text", "text": c}] if isinstance(c, str) else [b for b in as_list(c) if isinstance(b, dict)]
-    for b in blocks:
-        bt = b.get("type")
-        if bt == "text" and _str(b.get("text")):
-            a["_text"].append(b["text"])
-            if b["text"].startswith("API Error"):
-                a["error"] = _clip(b["text"], 200)
-        elif bt == "thinking" and _str(b.get("thinking")):
-            a["_reasoning"].append(b["thinking"])
-        elif bt == "tool_use":
-            cid = _str(b.get("id"))
-            a["tool_calls"].append({"id": cid, "name": _str(b.get("name")) or "", "input": _tool_input(b.get("input"))})
-            call_ts[cid] = parse_date(d.get("timestamp"))
-    return not m or not isinstance(m.get("content", []), (str, list)) or len(blocks) < len(as_list(c))
+    if usage and usage.get("output", 0) >= a["usage"].get("output", 0):
+        a["usage"] = usage
+    a["stop_reason"] = _name(m.get("stop_reason")) or a["stop_reason"]
+    a["error"] = error if error != "api_error" else a["error"] or error
+    a["_text"] += texts
+    a["_reasoning"] += thoughts
+    a["tool_calls"] += calls
+    call_ts.update({c["id"]: parse_date(d.get("timestamp")) for c in calls})
+    return True
 
 
-def _claude_user(d: dict, turns: list, call_ts: dict) -> bool:
-    c = as_dict(d.get("message")).get("content")
-    turn = {"role": "user", "ts": d.get("timestamp"), "is_sidechain": bool(d.get("isSidechain")), "text": "", "tool_results": [],
+def _claude_user(d: dict, turns: list, call_ts: dict, skipped: Counter) -> bool:
+    blocks = _blocks(as_dict(d.get("message")).get("content"), skipped)
+    if blocks is None:
+        return False
+    turn = {"role": "user", "ts": _time(d.get("timestamp")), "is_sidechain": bool(d.get("isSidechain")), "text": "", "tool_results": [],
             "_id": None, "_uuids": {d["uuid"]} if _str(d.get("uuid")) else set()}
-    blocks = [{"type": "text", "text": c}] if isinstance(c, str) else [b for b in as_list(c) if isinstance(b, dict)]
     for b in blocks:
         if b.get("type") == "tool_result":
             cid = _str(b.get("tool_use_id"))
@@ -197,58 +231,110 @@ def _claude_user(d: dict, turns: list, call_ts: dict) -> bool:
     turn["text"] = _clip("".join(b["text"] for b in blocks if b.get("type") == "text" and _str(b.get("text"))), TEXT_LIMIT)
     turn["role"] = "tool" if turn["tool_results"] and not turn["text"] else "user"
     turns.append(turn)
-    return not isinstance(c, (str, list)) or (isinstance(c, list) and len(blocks) < len(c))
+    return True
+
+
+# ---------------------------------------------------- copies of the same message
+def _unique_ids(t: dict) -> set:
+    """Ids that no other message has: record uuids, and Anthropic's message and call ids. Gateways may reuse theirs."""
+    ids = [*(t["_id"] or ())[:1], *(r["tool_use_id"] for r in t.get("tool_results", []))]
+    return t["_uuids"] | {i for i in ids if isinstance(i, str) and UNIQUE_ID_RE.fullmatch(i)}
+
+
+def _content(t: dict) -> str:
+    return json.dumps([t["role"], t["_id"], t["ts"], t["text"], t.get("_text"), t.get("tool_calls"), t.get("tool_results"), t.get("model"), t.get("usage")], default=str)
+
+
+def _same(t: dict, u: dict) -> bool:
+    """Is it one message? Different record uuids say no, even when time and text are equal."""
+    if _unique_ids(t) & _unique_ids(u):
+        return True
+    return not (t["_uuids"] and u["_uuids"]) and t["ts"] is not None and _content(t) == _content(u)
+
+
+def _turns(s: dict) -> list[dict]:
+    return [t for t in s["turns"] if t["role"] not in MARKERS]
+
+
+def _span(s: dict) -> tuple:
+    times = [t for t in (parse_date(x["ts"]) for x in _turns(s)) if t]
+    return (min(times).timestamp(), max(times).timestamp()) if times else (0, 0)
+
+
+def merge_files(sessions: list[dict], st: Stats) -> list[dict]:
+    """One session can have several files, for example after a move to another folder. Each message counts once.
+    A recorded total is used only when one file holds the whole session: totals of parts cannot be combined."""
+    groups: dict = {}
+    for s in sorted(sessions, key=lambda s: (*_span(s), s["file"])):
+        groups.setdefault(s["session_id"], []).append(s)
+    for group in groups.values():
+        first = group[0]
+        if len(group) == 1:
+            continue
+        merged, by_id, by_content, holds = [], {}, {}, []
+        for s in group:
+            holds.append(set())
+            for t in _turns(s):
+                ids, text = _unique_ids(t), _content(t)
+                old = next((by_id[i] for i in ids if i in by_id), None) or next((u for u in by_content.get(text, ()) if _same(t, u)), None)
+                if old is None:
+                    merged.append(t)
+                    by_content.setdefault(text, []).append(t)
+                elif t["role"] == "assistant":
+                    st.replayed += 1
+                    if t["usage"].get("output", 0) > old["usage"].get("output", 0):
+                        old["usage"] = t["usage"]  # the other file stops in the middle of this reply
+                by_id.update(dict.fromkeys(ids, old or t))
+                holds[-1].add(id(old or t))
+        whole = next((s for s, held in zip(group, holds) if len(held) == len(merged)), None)
+        damage = [t for s in group if s is not whole for t in s["turns"] if t["role"] == "damage"]
+        if whole:
+            first["turns"] = whole["turns"] + damage
+        else:
+            if all(t["ts"] is not None for t in merged):
+                merged.sort(key=lambda t: parse_date(t["ts"]))
+            first["turns"] = merged + damage
+            first["cost_note"] = "the session is spread over several files, so its recorded total is not used"
+    return [g[0] for g in groups.values()]
 
 
 def drop_replays(sessions: list[dict], st: Stats) -> list[dict]:
-    """A resumed or forked session starts with a copy of the earlier one. Count each message once, in the
-    session that started first. Copies are found by record uuid and by Anthropic's unique ids. Some gateways
-    reuse ids; without a unique one, only a full copy of an earlier session counts as a replay."""
-    def stamp(s):
-        times = [t for t in (parse_date(x.get("ts")) for x in s["turns"]) if t]
-        return (min(times).timestamp(), max(times).timestamp()) if times else (0, 0)
-
-    def unique(t) -> set:
-        ids = [*(t["_id"] or ())[:1], *(r["tool_use_id"] for r in t.get("tool_results", []))]
-        return t["_uuids"] | {i for i in ids if isinstance(i, str) and UNIQUE_ID_RE.fullmatch(i)}
-
-    def content(t) -> str:
-        return json.dumps([t["_id"], t["ts"], t["text"], t.get("_text"), t.get("tool_calls"), t.get("tool_results")], default=str)
+    """A resumed or forked session starts with a copy of the earlier one. Count each message once, in the session
+    that started first. Copies are found by unique ids; without one, only a full copy of an earlier session counts.
+    The recorded total of a session with copies may include the earlier spend, so it is not used."""
     seen: set = set()
-    earlier: dict = {}  # first record -> all records of the sessions that start with it
+    earlier: dict = {}  # first message -> the sessions that start with it
     out = []
-    for s in sorted(sessions, key=lambda s: (*stamp(s), s["is_subagent_file"], s["file"])):
-        whole = [content(t) for t in s["turns"] if t["role"] != "cost" and t["ts"] is not None]
-        copy = max((len(e) for e in earlier.get(whole[0] if whole else None, []) if whole[: len(e)] == e), default=0)
-        if whole:
-            earlier.setdefault(whole[0], []).append(whole)
-        kept, new, base, copied, at = [], set(), None, False, 0
-        for t in s["turns"]:
-            if t["role"] == "cost":
-                if copied and not any(k["role"] != "cost" for k in kept):
-                    base = t["total"]  # spend copied from, or restored for, the earlier session
-                else:
-                    kept.append(t)
-                continue
-            at += t["ts"] is not None
-            if unique(t) & seen or (t["ts"] is not None and at <= copy):
-                copied = True
-                st.replayed += t["role"] == "assistant"
-                continue
-            new |= unique(t)
-            kept.append(t)
-        seen |= new
-        totals = [t["total"] for t in kept if t["role"] == "cost"]
-        s["turns"] = [t for t in kept if t["role"] != "cost"]
-        if totals and not copied:
-            s["cost_recorded"] = totals[-1]
-        elif totals and base is not None and totals[-1] >= base:
-            s["cost_recorded"] = round(totals[-1] - base, 6)
-        elif totals:
-            s["cost_note"] = "recorded total may include the earlier session, so it is not used"
-        if s["turns"]:
+    for s in sorted(sessions, key=lambda s: (*_span(s), s["is_subagent_file"], s["file"])):
+        dated = [t for t in _turns(s) if t["ts"] is not None]
+        start = _content(dated[0]) if dated else None
+        copy = max((len(e) for e in earlier.get(start, []) if len(e) <= len(dated) and all(map(_same, e, dated))), default=0)
+        if dated:
+            earlier.setdefault(start, []).append(dated)
+        copies = {id(t) for t in dated[:copy]} | {id(t) for t in _turns(s) if _unique_ids(t) & seen}
+        for t in _turns(s):
+            seen |= _unique_ids(t)
+        if copies:
+            st.replayed += sum(1 for t in s["turns"] if id(t) in copies and t["role"] == "assistant")
+            s["turns"] = [t for t in s["turns"] if id(t) not in copies and t["role"] != "cost"]
+            s["cost_note"] = "the recorded total may include the earlier session, so it is not used"
+        if _turns(s):
             out.append(s)
     return out
+
+
+def settle(s: dict) -> dict:
+    """Replace the markers by what they say: the recorded total, if it covers every reply, and the damage."""
+    total = None
+    for t in s["turns"]:
+        if t["role"] == "cost":
+            total = t["total"]
+        elif t["role"] == "damage" or (t["role"] == "assistant" and t["model"] != SYNTHETIC):
+            total = None
+    s["cost_recorded"] = total
+    s["damaged"] = sum(1 for t in s["turns"] if t["role"] == "damage")
+    s["turns"] = _turns(s)
+    return s
 
 
 def drop_opencode_forks(sessions: list[dict], st: Stats) -> list[dict]:
@@ -270,25 +356,13 @@ def drop_opencode_forks(sessions: list[dict], st: Stats) -> list[dict]:
     return out
 
 
-def merge_same_id(sessions: list[dict]) -> list[dict]:
-    """A session that moved to another folder has two files. Labels and scores are per session id."""
-    by_id: dict = {}
-    for s in sessions:
-        first = by_id.setdefault((s["source"], s["session_id"]), s)
-        if first is not s:
-            first["turns"] += s["turns"]
-            costs = [c for c in (first["cost_recorded"], s["cost_recorded"]) if c is not None]
-            first["cost_recorded"] = max(costs) if len(costs) == 2 else None
-    return list(by_id.values())
-
-
 def collect_claude(base: Path, repo: Path | None, st: Stats) -> list[dict]:
     out = []
     for f in sorted(base.rglob("*.jsonl")) if base.is_dir() else []:
         s = parse_claude_file(f, st)
-        if s and in_scope(s["project"], repo, st):
+        if s and in_scope(s["project"], repo, st, s["parent_id"]):
             out.append(s)
-    out = merge_same_id(drop_replays(out, st))
+    out = [settle(s) for s in drop_replays(merge_files(out, st), st)]
     for s in out:
         for t in s["turns"]:
             if t["role"] == "assistant":
@@ -301,7 +375,7 @@ def collect_claude(base: Path, repo: Path | None, st: Stats) -> list[dict]:
 # --------------------------------------------------------------------- OpenCode
 def _oc_message_to_turn(info: dict, parts: list) -> list[dict]:
     parts = [p for p in as_list(parts) if isinstance(p, dict)]
-    ts = as_dict(info.get("time")).get("created")
+    ts = _time(as_dict(info.get("time")).get("created"))
 
     def text(kind: str) -> str:
         return _clip("".join(p["text"] for p in parts if p.get("type") == kind and _str(p.get("text"))), TEXT_LIMIT)
@@ -309,13 +383,12 @@ def _oc_message_to_turn(info: dict, parts: list) -> list[dict]:
         return [{"role": "user", "ts": ts, "is_sidechain": False, "text": text("text"), "tool_results": []}]
     tok = as_dict(info.get("tokens"))
     cache = as_dict(tok.get("cache"))
-    model = _str(info.get("modelID")) or _str(info.get("model"))
-    cost = info.get("cost")
-    a = {"role": "assistant", "ts": ts, "model": model, "requested_model": _str(info.get("modelID")), "provider": _str(info.get("providerID")),
-         "effort": _str(info.get("variant")) or _str(info.get("reasoningEffort")), "agent": _str(info.get("agent")) or _str(info.get("mode")),
-         "is_sidechain": False, "text": text("text"), "reasoning": text("reasoning"), "tool_calls": [], "stop_reason": _str(info.get("finish")), "error": None,
+    model = _name(info.get("modelID")) or _name(info.get("model"))
+    a = {"role": "assistant", "ts": ts, "model": model, "requested_model": _name(info.get("modelID")), "provider": _name(info.get("providerID")),
+         "effort": _name(info.get("variant")) or _name(info.get("reasoningEffort")), "agent": _name(info.get("agent")) or _name(info.get("mode")),
+         "is_sidechain": False, "text": text("text"), "reasoning": text("reasoning"), "tool_calls": [], "stop_reason": _name(info.get("finish")), "error": None,
          "usage": _usage(tok.get("input"), tok.get("output"), tok.get("reasoning"), cache.get("read"), cache.get("write")),
-         "cost": cost if number(cost) == cost else None}
+         "cost": known(info.get("cost"))}
     if info.get("error"):
         err = info["error"]
         msg = as_dict(as_dict(err).get("data")).get("message") or err
@@ -326,11 +399,11 @@ def _oc_message_to_turn(info: dict, parts: list) -> list[dict]:
             continue
         st = as_dict(p.get("state"))
         cid = _str(p.get("callID")) or _str(p.get("id"))
-        a["tool_calls"].append({"id": cid, "name": _str(p.get("tool")) or "", "input": _tool_input(st.get("input"))})
+        a["tool_calls"].append({"id": cid, "name": _name(p.get("tool")) or "", "input": _tool_input(st.get("input"))})
         if st.get("status") in ("completed", "error"):
             full = st.get("output") or st.get("error") or ""
             tm = as_dict(st.get("time"))
-            timed = all(number(tm.get(k)) for k in ("start", "end"))
+            timed = all(known(tm.get(k)) for k in ("start", "end"))
             # A shell command that fails is stored as "completed", with its exit code in the metadata.
             failed = st["status"] == "error" or bool(as_dict(st.get("metadata")).get("exit"))
             results.append(_result(cid, full if isinstance(full, str) else json.dumps(redact_all(full), default=str), failed, (tm["end"] - tm["start"]) / 1000 if timed else None))
@@ -338,8 +411,8 @@ def _oc_message_to_turn(info: dict, parts: list) -> list[dict]:
 
 
 def _new_oc_session(sid: str, directory, parent, version) -> dict:
-    return {"source": "opencode", "session_id": sid, "project": directory, "parent_id": _str(parent), "harness_version": _str(version),
-            "turns": [], "cost_recorded": None, "is_subagent_file": bool(_str(parent))}
+    return {"source": "opencode", "session_id": sid, "project": directory, "parent_id": _str(parent), "harness_version": _name(version),
+            "turns": [], "cost_recorded": None, "damaged": 0, "is_subagent_file": bool(_str(parent))}
 
 
 def _object(raw, st: Stats) -> dict | None:
@@ -358,6 +431,7 @@ def _add_message(s: dict, info, parts, st: Stats) -> None:
         s["turns"] += _oc_message_to_turn(info, parts)
     except Exception as e:  # as for Claude Code: skip the record, keep the session
         st.skipped["records"] += 1
+        s["damaged"] += 1
         print(f"[warn] {s['session_id']}: skipped a message ({type(e).__name__})", file=sys.stderr)
 
 
@@ -383,8 +457,9 @@ def _read_opencode_db(db: Path, repo: Path | None, st: Stats) -> list[dict]:
     for r in map(dict, con.execute("SELECT * FROM session")):
         data = (_object(r["data"], st) or {}) if r.get("data") else {}
         directory = _str(r.get("directory")) or _str(data.get("directory"))
-        if in_scope(directory, repo, st):
-            sessions[r["id"]] = _new_oc_session(str(r["id"]), directory, r.get("parent_id") or data.get("parentID"), r.get("version") or data.get("version"))
+        parent = r.get("parent_id") or data.get("parentID")
+        if in_scope(directory, repo, st, parent):
+            sessions[r["id"]] = _new_oc_session(str(r["id"]), directory, parent, r.get("version") or data.get("version"))
     parts: dict = {}
     for r in map(dict, con.execute("SELECT * FROM part ORDER BY id")):
         if "session_id" not in r or r["session_id"] in sessions:
@@ -396,6 +471,8 @@ def _read_opencode_db(db: Path, repo: Path | None, st: Stats) -> list[dict]:
             info = _object(r["data"], st)
             if info:
                 _add_message(sessions[r["session_id"]], info, parts.get(r["id"], []), st)
+            else:
+                sessions[r["session_id"]]["damaged"] += 1
     con.close()
     return [s for s in sessions.values() if s["turns"]]
 
@@ -409,7 +486,7 @@ def collect_opencode_exports(pattern: str, repo: Path | None, st: Stats) -> list
             print(f"[warn] skipped {f}: not a session export", file=sys.stderr)
             continue
         info = as_dict(d.get("info"))
-        if not in_scope(info.get("directory"), repo, st):
+        if not in_scope(info.get("directory"), repo, st, info.get("parentID")):
             continue
         s = _new_oc_session(_str(info.get("id")) or Path(f).stem, _str(info.get("directory")), info.get("parentID"), info.get("version"))
         for m in as_list(d.get("messages")):
@@ -417,31 +494,56 @@ def collect_opencode_exports(pattern: str, repo: Path | None, st: Stats) -> list
                 _add_message(s, m["info"], m.get("parts"), st)
             else:
                 st.skipped["records"] += 1
+                s["damaged"] += 1
         if s["turns"]:
             out.append(s)
     return out
 
 
 # --------------------------------------------------------------------- finalize
-def finalize(s: dict) -> dict:
-    s["tool_version"] = VERSION
+SYNTHETIC = "<synthetic>"  # Claude Code's own messages, such as an API error; nobody bills them
+
+
+def finalize(s: dict, st: Stats, repo: Path) -> dict:
+    """Totals of a session. A total is None when a part of it is unknown: a partial sum would look like a saving."""
+    s["tool_version"], s["collected_for"] = VERSION, str(repo)
     times = [t for t in (parse_date(t.get("ts")) for t in s["turns"]) if t]
     s["started"] = min(times).isoformat() if times else None
     s["ended"] = max(times).isoformat() if times else None
     replies = [t for t in s["turns"] if t["role"] == "assistant"]
-    models = Counter(redact(t["model"]) for t in replies if t.get("model"))
+    models = Counter(t["model"] for t in replies if t.get("model"))
     s["models"] = dict(models)
     s["primary_model"] = models.most_common(1)[0][0] if models else None
-    tot = Counter()
-    for t in replies:
-        tot.update(t["usage"])
-    s["usage"] = dict(tot)
+    billed = [t for t in replies if t.get("model") != SYNTHETIC]
+    for t in billed:
+        if t["usage"] and not any(t["usage"].values()) and (t["text"] or t["reasoning"] or t["tool_calls"]):
+            t["usage"] = {}  # an answer without tokens: the gateway did not count them
+        if t.get("cost") == 0 and (any(t["usage"].values()) or not t["usage"]):
+            t["cost"] = None  # OpenCode writes 0 for a model without a price
+    s["usage"] = {k: sum(t["usage"][k] for t in billed) if not s["damaged"] and all(k in t["usage"] for t in billed) else None for k in USAGE_KEYS}
     if s["source"] == "opencode":
-        costs = [t.get("cost") for t in replies]
-        s["cost_recorded"] = round(sum(costs), 6) if costs and None not in costs else None
+        costs = [t.get("cost") for t in billed]
+        s["cost_recorded"] = round(sum(costs), 6) if costs and None not in costs and not s["damaged"] else None
+    elif s["cost_recorded"] == 0 and any(any(t["usage"].values()) or not t["usage"] for t in billed):
+        s["cost_recorded"] = None
+    s["subagents_left_out"] = st.lost_subagents[s["session_id"]]
     s["assistant_turns"] = len(replies)
     s["user_turns"] = sum(1 for t in s["turns"] if t["role"] == "user")
     return s
+
+
+def starts(sessions: list[dict]):
+    """When the task of a session started. Subagents belong to the task of their parent: a window that cuts between
+    the two would lose their cost."""
+    by_id = {s["session_id"]: s for s in sessions}
+
+    def start(s: dict):
+        seen = {s["session_id"]}
+        while s.get("parent_id") in by_id and s["parent_id"] not in seen:
+            seen.add(s["parent_id"])
+            s = by_id[s["parent_id"]]
+        return parse_date(s["started"])
+    return start
 
 
 def main(argv=None) -> int:
@@ -473,14 +575,16 @@ def main(argv=None) -> int:
     opencode = {s["session_id"]: s for s in collect_opencode_exports(a.opencode_export, scope, st)} if a.opencode_export else {}
     opencode.update({s["session_id"]: s for s in collect_opencode_db(Path(os.path.expanduser(a.opencode_db)), scope, st)})  # a session can be in both
     sessions = collect_claude(Path(os.path.expanduser(a.claude_dir)), scope, st) + drop_opencode_forks(list(opencode.values()), st)
-    kept = [s for s in map(finalize, sessions) if not s["started"] or since <= parse_date(s["started"]) < until]
+    sessions = [finalize(s, st, repo) for s in sessions]
+    start = starts(sessions)
+    kept = [s for s in sessions if not start(s) or since <= start(s) < until]
 
     path = od / a.outfile
     write_text(path, "".join(json.dumps(s, ensure_ascii=False, default=str) + "\n" for s in kept))
     summary = {"tool_version": VERSION, "sessions": len(kept), "by_source": dict(Counter(s["source"] for s in kept)),
                "by_model": dict(Counter(s["primary_model"] or "?" for s in kept)), "window": [since.isoformat(), until.isoformat()],
                "excluded": dict(st.excluded), "skipped": dict(st.skipped), "replayed_replies": st.replayed,
-               "unknown_resumed_cost": sum(1 for s in kept if s.get("cost_note")), "file": str(path)}
+               "recorded_cost_not_used": sum(1 for s in kept if s.get("cost_note")), "without_date": sum(1 for s in kept if not s["started"]), "file": str(path)}
     write_json(od / "collect-summary.json", summary)
     print(json.dumps(summary, indent=2))
     if not kept:
