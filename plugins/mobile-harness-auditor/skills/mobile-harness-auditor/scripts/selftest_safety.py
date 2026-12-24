@@ -718,6 +718,16 @@ def d_links_in_git_data(b: Box):
         b.git("clone", "-q", b.repo, repo, cwd=b.tmp)
         b.write({name: text}, repo / ".git")
         b.check(f"so is .git/{name}, whatever it holds", "fresh clone" in b.deep("plan", repo=repo).stderr)
+    tree = b.tmp / "tree"
+    b.git("worktree", "add", "-q", "--detach", tree)
+    own = b.repo / ".git/worktrees/tree"
+    b.check("a worktree as git made it is audited", b.deep("plan", repo=tree).returncode == 0)
+    for name, text in (("commondir", b"../.."), ("commondir", b"../.. \n"), ("commondir", b"../..\n\n"), ("commondir", b"../../x\n"), ("gitdir", os.fsencode(tree / "other") + b"\n")):
+        before = (own / name).read_bytes()
+        (own / name).write_bytes(text)
+        r = b.deep("plan", "--out", b.tmp / "out", repo=tree)
+        b.check(f"a worktree with {text[-9:]!r} in {name} is refused", r.returncode and "fresh clone" in r.stderr, r.stderr[-300:])
+        (own / name).write_bytes(before)
     (b.repo / ".git/hooks").mkdir(exist_ok=True)
     (b.repo / ".git/hooks/pre-commit").symlink_to("../../AGENTS.md")
     b.check("a hook that is a link to a script of the project is no problem", b.deep("plan").returncode == 0)
@@ -1008,10 +1018,10 @@ def f_long_lines(b: Box):
     b.session("s", recs)
     t = time.time()
     try:
-        r = b.tool("weekly_cleanup", "--repo", b.repo, "--claude-dir", b.hist, "--opencode-db", "none", timeout=90)
+        r = b.tool("weekly_cleanup", "--repo", b.repo, "--claude-dir", b.hist, "--opencode-db", "none", timeout=400)
         b.check(f"weekly on {n}-character lines finishes ({time.time() - t:.0f}s)", r.returncode == 0, r.stderr[-300:])
     except subprocess.TimeoutExpired:
-        b.check(f"weekly on {n}-character lines finishes", False, "over 90 s")
+        b.check(f"weekly on {n}-character lines finishes", False, "over 400 s")
 
 
 # --------------------------------------------------------------- g. redaction

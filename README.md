@@ -151,7 +151,7 @@ Start with a three-unit pilot to see the real cost on your project. The skill as
 ## Privacy
 
 - The weekly checks run locally, and the scripts send nothing over the network. They do not run programs named in the audited repo's git configuration, and do not read or write through links that leave it.
-- Only sessions started inside the audited folder are kept. To find them, the scripts read the whole local history. Common key formats and passwords are redacted, but no filter recognizes every secret.
+- Only sessions that stayed inside the audited folder are kept; the others are counted. To find them, the scripts read the whole local history. Common key formats and passwords are redacted, but no filter recognizes every secret.
 - The optional `npx skills` installer is a separate tool with its own anonymous telemetry. Set `DISABLE_TELEMETRY=1` to turn it off.
 - When your agent reviews the findings, it reads them through the model provider you already use. A deep audit sends project files and samples of recorded command output to that provider too.
 - Reports can contain excerpts from your sessions. They go to `.harness-audit/`. The scripts ask git whether that folder is really ignored, and refuse to write if it is not. Treat it as confidential. Your own files there, such as `labels.csv`, are read but never copied, changed or deleted; only `metrics.py tag` adds a line to `changes.jsonl`.
