@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Audit the workspace layout, build setup and device-evidence commands. No model calls, no builds.
+
+Usage:
+  workspace_audit.py --repo . [--out DIR]
+
+--repo is the folder where agents are launched. Repos cloned below it are discovered automatically.
+Writes <out>/workspace-findings.json/.md and <out>/workspace-map.json.
+Check IDs W* (workspace), B1x-B2x (build setup) and E* (evidence) are in references/rule-catalog.md.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hx_common import (all_rules, clip, finding, findings_markdown, git, nested_repos, out_dir, read_jsonc,  # noqa: E402
+                       read_text, sort_findings, write_json)
+
+MANIFESTS = (".gitmodules", "west.yml", "default.xml", ".meta", ".meta.yaml", "mani.yaml", "workspace.yaml", "workspace.lock", "workspace.json")
+UNSCOPED_RE = re.compile(r"\b(run (the |all )?tests|build the (app|project)|the (repo|repository|app|project)|rode os testes|o projeto)\b", re.I)
+SHARED_VERSIONS = re.compile(r"^(kotlin|agp|android-?gradle-?plugin|androidGradlePlugin|ksp|compose\w*|skie|gradle|coroutines\w*|ktor\w*|serialization\w*)$", re.I)
+SCRIPT_SUFFIXES = {".sh", ".bash", ".zsh", ".py", ".rb", ".md", ".yml", ".yaml", ".mk"}
+SCRIPT_NAMES = {"Makefile", "Fastfile", "Justfile", "Taskfile"}
+
+
+class Audit:
+    def __init__(self, root: Path):
+        self.root = root
+        self.items: list[dict] = []
+
+    def add(self, *a, **k):
+        self.items.append(finding(*a, **k))
+
+    def rel(self, p: Path) -> str:
+        return "." if p == self.root else str(p.relative_to(self.root))
+
+
+def files_of(repo: Path) -> list[str]:
+    """Tracked files when git is available; it is fast on large repos and skips build output."""
+    out = git(repo, "ls-files")
+    return out.splitlines() if out else []
+
+
+# ------------------------------------------------------------------ workspace
+def check_workspace(a: Audit, repos: list[Path]):
+    if not repos:
+        return
+    root = a.root
+    negations = read_text(root / ".ignore") + "\n" + read_text(root / ".rgignore")
+    submodules = read_text(root / ".gitmodules")
+    root_is_repo = git(root, "rev-parse", "--git-dir") is not None
+    for r in repos:
+        name = a.rel(r)
+        ignored = git(root, "check-ignore", "-v", name) if root_is_repo else None
+        negated = re.search(rf"^!/?{re.escape(name)}(/|\s*$)", negations, re.M)
+        if ignored:
+            src = ignored.split(":", 1)[0]
+            local = src.endswith("info/exclude")
+            if not (local and negated):
+                a.add("W01", "medium" if negated else "high", "Nested repo is hidden from agent search", file=name,
+                      evidence=f"ignored by {ignored.split(chr(9))[0]}" + ("; .ignore negation helps ripgrep only" if negated else ""),
+                      fix="Searches from the workspace root skip ignored folders, so the agent can conclude that code does not exist. Ignore the folder in .git/info/exclude instead of .gitignore, and add `!/" + name + "/` to .ignore.",
+                      scope="workspace", confidence="high")
+        elif root_is_repo and name not in submodules:
+            a.add("W02", "medium", "Nested repo is neither ignored nor declared", file=name,
+                  fix="`git add -A` at the root records it as a broken submodule entry. Exclude it in .git/info/exclude (plus an .ignore negation) or declare it as a submodule.", scope="workspace")
+        has_agents, has_claude = (r / "AGENTS.md").exists(), (r / "CLAUDE.md").exists()
+        if not has_agents and not has_claude:
+            a.add("W04", "medium", "Nested repo has no agent instructions", file=name, fix="Add a short AGENTS.md: purpose, build and test commands, no-edit paths, who consumes it.", scope="workspace")
+        elif has_agents and not has_claude and (root / "CLAUDE.md").exists():
+            a.add("W05", "high", "Repo rules are skipped by Claude Code", file=f"{name}/AGENTS.md",
+                  evidence="the root has CLAUDE.md and this repo only has AGENTS.md",
+                  fix="By default Claude Code reads AGENTS.md only when no CLAUDE.md applies. Add a CLAUDE.md containing `@AGENTS.md` to this repo.", scope="claude-code", confidence="high", kind="safe-fix")
+        status = git(r, "status", "--porcelain")
+        branch = git(r, "symbolic-ref", "-q", "--short", "HEAD")
+        unpushed = git(r, "log", "--branches", "--not", "--remotes", "--oneline", "-n", "50") if git(r, "remote") else None
+        state = [s for s, on in ((f"{len(status.splitlines()) if status else 0} uncommitted files", status), ("detached HEAD", branch is None), ("unpushed commits", unpushed)) if on]
+        if state:
+            a.add("W07", "info", "Nested repo has local state to protect", file=name, evidence=", ".join(state),
+                  fix="Record commit and dirty state with every build and evidence bundle; `git clean -ffdx` at the root would delete this work.", scope="workspace")
+        settings = read_jsonc(r / ".claude" / "settings.json") if (r / ".claude" / "settings.json").exists() else None
+        if (settings and (settings.get("hooks") or settings.get("permissions"))) or any((r / n).exists() for n in ("opencode.json", "opencode.jsonc")):
+            a.add("W08", "high", "Repo guards do not apply when agents start at the root", file=name,
+                  evidence="hooks, permissions or OpenCode config defined inside the nested repo",
+                  fix="Shared settings load from the launch folder only. Move guards that must always hold to the root config, or start single-repo work inside the repo.", scope="workspace")
+    if root_is_repo and git(root, "ls-files", "-s"):
+        for line in git(root, "ls-files", "-s").splitlines():
+            if line.startswith("160000"):
+                path = line.split("\t", 1)[1]
+                if path not in submodules:
+                    a.add("W03", "high", "Submodule entry without .gitmodules", file=path, fix=f"`git rm --cached {path}`, then ignore or declare the repo.", scope="workspace", confidence="high")
+    if len(repos) >= 2 and not any((root / m).exists() for m in MANIFESTS):
+        a.add("W06", "high", "Nested repos are not pinned to known-compatible revisions", evidence=", ".join(a.rel(r) for r in repos),
+              fix="Keep a manifest with one commit per repo and have the build tool check it; otherwise evidence can come from a mix of versions nobody shipped.", scope="workspace")
+    skills = defaultdict(list)
+    for r in [root, *repos]:
+        for base in (".claude/skills", ".opencode/skills", ".agents/skills"):
+            for s in (r / base).glob("*/SKILL.md"):
+                skills[s.parent.name].append(a.rel(s))
+    for n, paths in skills.items():
+        if len(paths) > 1:
+            a.add("W09", "medium", "Same skill name in more than one place", file=paths[0], evidence=", ".join(paths), fix="Keep one source and distribute it (plugin or shared skills path); copies drift.", scope="workspace")
+    names = {p for r in repos for p in Path(a.rel(r)).parts}
+    for rule in all_rules(root):
+        if "/" not in rule["file"] and UNSCOPED_RE.search(rule["text"]) and not any(n.lower() in rule["text"].lower() for n in names):
+            a.add("W10", "medium", "Root rule does not say which repo it applies to", file=rule["file"], line=rule["line"], evidence=rule["text"],
+                  fix="Name the repo or path. With several repos in view, \"run the tests\" has more than one meaning.", scope="workspace", confidence="low")
+
+
+def check_version_skew(a: Audit, repos: list[Path]):
+    versions = defaultdict(dict)
+    for r in repos:
+        text = read_text(r / "gradle" / "libs.versions.toml")
+        m = re.search(r"^\[versions\](.*?)(?=^\[|\Z)", text, re.S | re.M)
+        for k, v in re.findall(r'^\s*([\w.-]+)\s*=\s*"([^"]+)"', m.group(1) if m else "", re.M):
+            if SHARED_VERSIONS.match(k):
+                versions[k.lower()][a.rel(r)] = v
+    for k, by in versions.items():
+        if len(set(by.values())) > 1:
+            a.add("W11", "high", f"Toolchain version differs between repos: {k}", evidence=", ".join(f"{r}={v}" for r, v in by.items()),
+                  fix="Share one version catalog. Mismatched compiler or plugin versions break composite builds and native libraries.", scope="kmp", confidence="high")
+
+
+# ---------------------------------------------------------------- build setup
+def check_gradle(a: Audit, repo: Path, tracked: list[str]):
+    if not any((repo / n).exists() for n in ("settings.gradle", "settings.gradle.kts")):
+        return
+    where = a.rel(repo)
+    pf = str(Path(where) / "gradle.properties")
+    text = "\n".join(l for l in (read_text(repo / "gradle.properties") + "\n" + read_text(Path.home() / ".gradle" / "gradle.properties")).splitlines() if not l.strip().startswith("#"))
+    props = {k.strip(): v.strip() for k, _, v in (l.partition("=") for l in text.splitlines()) if v}
+
+    def on(k):
+        return props.get(k, "").lower() == "true"
+    if not on("org.gradle.configuration-cache"):
+        a.add("B10", "high", "Gradle configuration cache is not enabled", file=pf, fix="Trial `--configuration-cache`, fix reported problems, then set org.gradle.configuration-cache=true.", scope="android/kmp", confidence="high")
+    if not on("org.gradle.caching"):
+        a.add("B11", "high", "Gradle build cache is not enabled", file=pf, fix="Set org.gradle.caching=true; consider a remote cache shared with CI.", scope="android/kmp", confidence="high")
+    if props.get("org.gradle.daemon", "").lower() == "false" or on("kotlin.native.disableCompilerDaemon"):
+        a.add("B12", "high", "Gradle or Kotlin/Native daemon disabled", file=pf, fix="Remove the setting for local and agent runs; every command pays a cold start.", scope="android/kmp", confidence="high")
+    if "org.gradle.jvmargs" not in props:
+        a.add("B13", "medium", "Gradle heap not configured", file=pf, fix="The default is 512 MB. Set org.gradle.jvmargs and tune until garbage collection stays under 5% of build time.", scope="android/kmp")
+    gradle_files = [f for f in tracked if f.endswith((".gradle", ".gradle.kts"))]
+    texts = {f: read_text(repo / f) for f in gradle_files}
+    blob = "\n".join(texts.values())
+    kmp = re.search(r'kotlin\("multiplatform"\)|org\.jetbrains\.kotlin\.multiplatform|iosSimulatorArm64\s*\(', blob) is not None
+
+    def hits(rx):
+        return [(f, t[: m.start()].count("\n") + 1, m.group(0)) for f, t in texts.items() if (m := re.search(rx, t))]
+    if kmp and on("org.gradle.configureondemand"):
+        a.add("B14", "medium", "Configure on demand is on in a KMP build", file=pf, fix="Remove it; Kotlin Multiplatform does not support it.", scope="kmp", confidence="high", kind="safe-fix")
+    if any(k.startswith("kotlin.native.cacheKind") for k in props) or hits(r"disableNativeCache"):
+        a.add("B15", "high", "Kotlin/Native compiler cache overridden", file=pf, fix="Remove the override and retest; without the cache every debug framework link is slow.", scope="kmp")
+    for rx, fid, sev, title, fix, scope in (
+        (r"mavenLocal\(\)", "B16", "high", "mavenLocal() repository in use", "Local artifacts go stale silently. Prefer a composite build (includeBuild) for local work, or restrict it with a content filter.", "android/kmp"),
+        (r'["\':][\w.\-]*-SNAPSHOT["\']|:\d+(\.\d+)*\.\+["\']|latest\.release', "B17", "medium", "Changing or dynamic dependency version", "Pin the version; changing versions cause network checks and results that differ between runs.", "android/kmp"),
+        (r"transitiveExport\s*=\s*true", "B19", "medium", "Transitive export in an Apple framework", "Export only the modules Swift calls; wide exports slow every link.", "kmp"),
+        (r"iosX64\s*\(", "B21", "info", "Intel simulator target declared", "Remove iosX64 if no one builds on Intel Macs.", "kmp"),
+    ):
+        found = hits(rx)
+        if found:
+            f, line, ev = found[0]
+            a.add(fid, sev, title, file=str(Path(where) / f), line=line, evidence=f"{ev} ({len(found)} files)", fix=fix, scope=scope)
+    if (repo / "buildSrc").is_dir():
+        a.add("B18", "medium", "Build logic lives in buildSrc", file=str(Path(where) / "buildSrc"), fix="Any change there invalidates the whole build. Move it to an included build (build-logic).", scope="android/kmp")
+    settings = "\n".join(read_text(repo / n) for n in ("settings.gradle", "settings.gradle.kts"))
+    if re.search(r"includeBuild\(?\s*[\"']\.\./", settings) and "substitute(" not in settings:
+        a.add("B20", "low", "Composite build without explicit substitutions", file=str(Path(where) / "settings.gradle"), fix="Declare dependencySubstitution rules; without them Gradle always configures the whole included build.", scope="android/kmp")
+
+
+def check_scripts(a: Audit, repo: Path, tracked: list[str]):
+    """Scripts, CI files and docs that agents run or copy from."""
+    checks = (
+        ("E01", "high", r"adb(\s+-s\s+\S+)?\s+(shell\s+)?logcat\b(?!.*(\s-d\b|\s-t\b|\s-c\b|\s-m\b|timeout))", "Unbounded logcat command", "Use -d or -t, filter by --pid or --uid and level, and write to a file."),
+        ("E02", "medium", r"dumpsys\s*(?=$|[|>&;`\"'])", "dumpsys without a service name", "Name the service, for example `dumpsys gfxinfo <package>`; the bare command dumps every system service."),
+        ("E03", "high", r"adb(\s+-s\s+\S+)?\s+shell\s+screencap\b[^\n]*>", "Screenshot redirected through adb shell", "Use `adb exec-out screencap -p > file.png`, then check that the file is not empty."),
+        ("E04", "medium", r"\bandroid\s+layout\b.*--diff", "Deprecated Android CLI option", "`layout --diff` no longer does anything. Compare saved layout files instead."),
+        ("B24", "medium", r"gradlew?\s+(?:-\S+\s+)*(build|assemble|allTests)(?=\s|$|`)", "Project-wide Gradle task in a script or doc", "Point agents to the module task; keep the project-wide one for CI."),
+    )
+    for f in tracked:
+        p = Path(f)
+        if p.suffix not in SCRIPT_SUFFIXES and p.name not in SCRIPT_NAMES:
+            continue
+        full = repo / f
+        if full.is_symlink() or not full.is_file() or full.stat().st_size > 500_000:
+            continue
+        text = read_text(full)
+        file = str(Path(a.rel(repo)) / f)
+        for fid, sev, rx, title, fix in checks:
+            m = re.search(rx, text, re.M)
+            if m and not (fid == "B24" and (".github" in p.parts or p.suffix in (".yml", ".yaml"))):
+                a.add(fid, sev, title, file=file, line=text[: m.start()].count("\n") + 1, evidence=m.group(0), fix=fix, scope="evidence" if fid[0] == "E" else "android/kmp")
+        m = re.search(r"xcodebuild[^\n]*(\\\n[^\n]*)*\|(?!\|)", text)
+        if m and "pipefail" not in text and p.suffix != ".md":
+            a.add("B23", "high", "xcodebuild piped without pipefail", file=file, line=text[: m.start()].count("\n") + 1, evidence=clip(m.group(0), 120),
+                  fix="Add `set -o pipefail`; without it a failed build can exit 0.", scope="ios", confidence="high", kind="safe-fix")
+
+
+def check_app_code(a: Audit, repo: Path):
+    if git(repo, "grep", "-lE", r"testTag\(", "--", "*.kt") and not git(repo, "grep", "-l", "testTagsAsResourceId", "--", "*.kt"):
+        a.add("E05", "medium", "Compose test tags are invisible to device tools", file=a.rel(repo), fix="Set testTagsAsResourceId = true near the Compose root (debug builds are enough) so layout dumps expose stable ids.", scope="evidence")
+    secure = git(repo, "grep", "-l", "FLAG_SECURE", "--", "*.kt", "*.java")
+    if secure:
+        a.add("E06", "medium", "Secure screens block screenshots", file=str(Path(a.rel(repo)) / secure.splitlines()[0]), evidence=f"FLAG_SECURE in {len(secure.splitlines())} files",
+              fix="Make the evidence command report an explicit `secure_screen` status and fall back to the UI tree; an empty image otherwise looks like a broken app.", scope="evidence")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--out")
+    args = ap.parse_args(argv)
+    root = Path(args.repo).resolve()
+    od = out_dir(root, args.out)
+    a = Audit(root)
+    repos = nested_repos(root)
+    everything = [root, *repos]
+    check_workspace(a, repos)
+    check_version_skew(a, everything)
+    ws = []
+    for r in everything:
+        tracked = files_of(r)
+        check_gradle(a, r, tracked)
+        check_scripts(a, r, tracked)
+        check_app_code(a, r)
+        ws.append({"path": a.rel(r), "commit": git(r, "rev-parse", "HEAD"), "dirty": bool(git(r, "status", "--porcelain")), "tracked_files": len(tracked)})
+    items = sort_findings(a.items)
+    write_json(od / "workspace-findings.json", {"findings": items})
+    write_json(od / "workspace-map.json", {"root": str(root), "repos": ws})
+    (od / "workspace-findings.md").write_text(findings_markdown("Workspace, build and evidence audit", items), encoding="utf-8")
+    print(json.dumps({"repos": len(ws), "findings": len(items), "out": str(od)}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,13 @@
+{
+  "name": "mobile-harness",
+  "description": "Audit and maintain the setup coding agents use on Android, KMP and iOS projects.",
+  "owner": { "name": "lomartins" },
+  "plugins": [
+    {
+      "name": "mobile-harness-auditor",
+      "source": "./plugins/mobile-harness-auditor",
+      "description": "Finds contradictory rules, agent loops, noisy commands, slow builds and hidden repos in mobile projects, ranked by severity.",
+      "category": "development"
+    }
+  ]
+}

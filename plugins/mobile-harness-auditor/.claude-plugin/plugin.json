@@ -1,0 +1,10 @@
+{
+  "name": "mobile-harness-auditor",
+  "version": "0.1.0",
+  "description": "Audits the setup coding agents use on Android, Kotlin Multiplatform and iOS projects: rules, skills, model settings, builds, device evidence and command output.",
+  "author": { "name": "lomartins" },
+  "homepage": "https://github.com/lomartins/mobile-harness-auditor",
+  "repository": "https://github.com/lomartins/mobile-harness-auditor",
+  "license": "MIT",
+  "keywords": ["android", "ios", "kotlin-multiplatform", "agents-md", "context-engineering", "audit", "opencode"]
+}

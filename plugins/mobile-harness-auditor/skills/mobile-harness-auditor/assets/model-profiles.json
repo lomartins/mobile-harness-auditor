@@ -1,0 +1,84 @@
+{
+  "last_verified": "2026-12-23",
+  "max_age_days": 60,
+  "note": "Machine-readable check data used by static_audit.py. Human explanation and sources live in references/model-profiles.md. When a vendor changes behavior, update both files and bump last_verified.",
+  "families": {
+    "claude": {
+      "match": ["claude", "\\bopus\\b", "\\bsonnet\\b", "\\bhaiku\\b", "\\bfable\\b"],
+      "ignored_or_rejected_params": ["temperature", "top_p", "top_k"],
+      "param_note": "Claude Opus/Sonnet 5.6 reject temperature, top_p and top_k with a 400 error; 5.5 accepts them but they rarely help agentic coding.",
+      "forbidden_params": [],
+      "min_output_tokens": 64000,
+      "output_note": "Thinking counts toward max_tokens. Anthropic recommends 128000 for agentic coding on Opus 5.5/5.6.",
+      "legacy_ids": [],
+      "reasoning_passthrough": false,
+      "default_effort": "medium",
+      "structure_level": "low"
+    },
+    "deepseek": {
+      "match": ["deepseek"],
+      "ignored_or_rejected_params": ["temperature", "presence_penalty", "frequency_penalty"],
+      "param_note": "DeepSeek thinking mode (the default) silently ignores temperature, presence_penalty and frequency_penalty.",
+      "forbidden_params": [],
+      "min_output_tokens": 32000,
+      "output_note": "Long reasoning plus a low output cap ends steps without a patch (OpenCode does not re-prompt after a cut-off).",
+      "legacy_ids": ["deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash"],
+      "legacy_note": "deepseek-chat and deepseek-reasoner were retired on 2026-07-24; deepseek-v4-flash is a legacy alias routed to V4.1. Use deepseek-flash or deepseek-v4-pro.",
+      "reasoning_passthrough": true,
+      "reasoning_field": "reasoning_content",
+      "default_effort": "high",
+      "structure_level": "medium"
+    },
+    "kimi": {
+      "match": ["kimi", "moonshot", "(^|[/:_-])k3([.\\[-]|$)"],
+      "ignored_or_rejected_params": ["temperature", "top_p", "presence_penalty", "frequency_penalty", "n"],
+      "param_note": "Kimi K3 and K3.1 Pro fix temperature at 1.0 and top_p at 0.95; Moonshot says not to pass them.",
+      "forbidden_params": ["thinking"],
+      "forbidden_note": "K3 always thinks with Preserved Thinking on; the thinking parameter is a K2.x field and should be removed.",
+      "min_output_tokens": 16000,
+      "output_note": "Moonshot requires max_tokens >= 16000 so reasoning and content are not truncated.",
+      "legacy_ids": ["kimi-k2.5", "kimi-k2.6"],
+      "legacy_note": "K2.5/K2.6 use a different thinking contract. Prefer kimi-k3 / kimi-k3.1-pro (or k3.1-pro on the Kimi Code plan); kimi-k2.7-code is still documented for the fast tier.",
+      "reasoning_passthrough": true,
+      "reasoning_field": "reasoning_content",
+      "default_effort": "max",
+      "structure_level": "medium-boundaries"
+    },
+    "glm": {
+      "match": ["\\bglm", "zhipu", "z-ai", "\\bzai\\b"],
+      "ignored_or_rejected_params": [],
+      "param_note": "",
+      "forbidden_params": [],
+      "forbidden_values": {"thinking.type": ["disabled", "none", "off", "false"]},
+      "forbidden_note": "GLM-5.3, GLM-5.3-Flash and GLM-5.4 reject thinking.type=disabled; use reasoning_effort=low instead.",
+      "min_output_tokens": 32000,
+      "output_note": "",
+      "legacy_ids": ["glm-4.5", "glm-4.6"],
+      "legacy_note": "Older GLM ids auto-decide thinking and lack effort control.",
+      "reasoning_passthrough": true,
+      "reasoning_field": "reasoning_content",
+      "preserved_thinking_flag": "clear_thinking: false",
+      "default_effort": "max",
+      "structure_level": "medium"
+    }
+  },
+  "deprecated_env": {
+    "ANTHROPIC_SMALL_FAST_MODEL": "Deprecated in Claude Code; use ANTHROPIC_DEFAULT_HAIKU_MODEL."
+  },
+  "claude_code_slot_vars": [
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL"
+  ],
+  "priors": {
+    "note": "Cost multipliers Anthropic measured on its own 44-ticket support-desk benchmark with Claude Opus 5.5 (Dec 2026). Claude-only, illustrative; use as priors for estimates, never as measured gains.",
+    "verification_ritual": 0.23,
+    "reviewer_every_step": 0.89,
+    "mandatory_delegation": 0.55,
+    "booster_words": 0.11,
+    "tool_trim_kimi_output": 0.20,
+    "tool_trim_kimi_thinking": 0.42
+  }
+}

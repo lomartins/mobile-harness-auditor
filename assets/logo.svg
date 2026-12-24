@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Mobile Harness Auditor logo">
+  <rect width="256" height="256" rx="56" fill="#0E1B2A"/>
+  <rect x="62" y="34" width="104" height="188" rx="20" fill="none" stroke="#E8F0F7" stroke-width="10"/>
+  <path d="M102 52h24" stroke="#E8F0F7" stroke-width="8" stroke-linecap="round"/>
+  <g stroke-width="10" stroke-linecap="round">
+    <path d="M84 84h58" stroke="#5B7690"/>
+    <path d="M84 108h34" stroke="#5B7690"/>
+    <path d="M84 188h38" stroke="#5B7690"/>
+  </g>
+  <circle cx="150" cy="146" r="42" fill="#0E1B2A" stroke="#3DDC97" stroke-width="12"/>
+  <path d="M181 177l29 29" stroke="#3DDC97" stroke-width="16" stroke-linecap="round"/>
+  <path d="M131 147l13 13 25-27" fill="none" stroke="#FFB454" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

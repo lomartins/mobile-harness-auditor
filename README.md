@@ -1,0 +1,162 @@
+<p align="center">
+  <img src="assets/logo.svg" width="132" alt="Mobile Harness Auditor logo">
+</p>
+
+<h1 align="center">Mobile Harness Auditor</h1>
+
+<p align="center">
+  <b>Find out why your coding agents struggle in your mobile codebase, and what to fix first.</b><br>
+  A Claude Code skill for Android, Kotlin Multiplatform and iOS projects.
+</p>
+
+<p align="center">
+  <a href="https://github.com/lomartins/mobile-harness-auditor/actions/workflows/tests.yml"><img src="https://github.com/lomartins/mobile-harness-auditor/actions/workflows/tests.yml/badge.svg" alt="Tests"></a>
+  <img src="https://img.shields.io/badge/python-3.9%2B-3DDC97" alt="Python 3.9+">
+  <img src="https://img.shields.io/badge/dependencies-none-3DDC97" alt="No dependencies">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3DDC97" alt="MIT license"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#what-it-finds">What it finds</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#deep-audit">Deep audit</a> ·
+  <a href="#privacy">Privacy</a>
+</p>
+
+---
+
+Your agent reruns the same broken build. It ignores a rule you wrote last month. It says a class has no usages when it has forty. You try a bigger model, and the bill grows faster than the results.
+
+Often the model is not the problem. The problem is what surrounds it: rules that contradict each other, a build command that prints thousands of lines and hides the error, a repo the search tool cannot see.
+
+**Mobile Harness Auditor reads your rules, your configuration and your real agent sessions, then gives you a list of problems ranked by severity, each with its evidence and a fix.**
+
+## Install
+
+In Claude Code:
+
+```
+/plugin marketplace add lomartins/mobile-harness-auditor
+/plugin install mobile-harness-auditor@mobile-harness
+```
+
+Then open the project you want to audit and ask:
+
+> Run the weekly harness audit.
+
+You need Python 3.9 or newer and git. There is nothing else to install.
+
+<details>
+<summary>Install without the plugin system, or for OpenCode</summary>
+
+```bash
+git clone https://github.com/lomartins/mobile-harness-auditor
+mkdir -p ~/.claude/skills
+cp -r mobile-harness-auditor/plugins/mobile-harness-auditor/skills/mobile-harness-auditor ~/.claude/skills/
+```
+
+OpenCode can also load skills from `~/.claude/skills`. The audit reads OpenCode history as well as Claude Code history.
+
+</details>
+
+## What it finds
+
+105 checks across the places where mobile agent setups break:
+
+| Area | Examples |
+|---|---|
+| **Rules** | Contradictions, vague wording, dead paths, commands that no longer exist, missing completion criteria |
+| **Agent behavior** | Loops, failing commands retried, edits that undo each other, reasoning that mentions conflicting rules |
+| **Command output** | Progress bars and task lists that fill the context, failures without a cause, failures that exit 0 |
+| **Builds and tests** | Caches turned off, project-wide builds for a one-module change, every KMP target built for an Android edit |
+| **Device evidence** | Unbounded `logcat`, raw UI dumps, screenshots that fail silently on secure screens |
+| **Workspace** | Nested repos hidden from search, rules that never load, toolchain versions that drift between repos |
+| **Model settings** | Rejected parameters, lost reasoning, low output limits and unpinned subagents for Claude, DeepSeek, Kimi and GLM |
+
+The [check catalog](plugins/mobile-harness-auditor/skills/mobile-harness-auditor/references/rule-catalog.md) lists every check and says which ones are heuristics.
+
+### What a finding looks like
+
+This one comes from a deep audit of a small sample project:
+
+> **High: Opposite rules for where new screens go**
+>
+> Line 4 requires new screens in the `feature` module. Line 5 forbids adding code there and sends new screens to `app`. An agent cannot obey both, so screen placement depends on which line it follows.
+>
+> `AGENTS.md:4`
+>
+> **Fix:** Delete line 4 and keep the `app` rule, since `settings.gradle.kts` includes only `:app`.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[Rules, skills<br>and configs] --> D[Local checks]
+    B[Agent session<br>history] --> D
+    C[Repos and<br>build files] --> D
+    D --> E[Agent confirms<br>each finding]
+    E --> F[Ranked report<br>with fixes]
+    F --> G[You approve<br>changes]
+    G --> H[Measure<br>before and after]
+    H -.-> D
+```
+
+1. **Scripts look for candidates.** They run on your machine and call no model.
+2. **Your agent checks them.** It opens the cited file or session and drops false alarms.
+3. **You decide.** Safe fixes, such as a dead path, go on a branch. Changes that affect agent behavior are proposed one at a time.
+4. **You measure.** Tag a change, keep working, then compare cost, loops and success before and after.
+
+Run it weekly to catch rules that go out of date.
+
+### Ask for what you need
+
+| Say | You get |
+|---|---|
+| "Run the weekly harness audit" | Ranked findings and a cleanup plan |
+| "Why does the agent keep looping on builds?" | The sessions, commands and rules behind the loop |
+| "Run a deep audit of this project" | A long, resumable audit with a cost estimate first |
+| "Did last week's change help?" | A before and after comparison, with a warning when there is too little data |
+
+## Deep audit
+
+For large projects, an orchestrator can work for hours without relying on one very long session:
+
+- It splits the project into small units and gives each one a **fresh, read-only session**.
+- It works on **disposable copies** of your repos at their current commit.
+- It **checks every quote** against the code and discards findings whose evidence does not exist.
+- A second model **tries to refute** the critical and high findings.
+- It stops at your **time and cost limits**, and resumes where it left off.
+
+Start with a three-unit pilot to see the real cost on your project. The skill asks for your approval before a full run.
+
+## Privacy
+
+- The weekly checks run locally, and the scripts send nothing over the network.
+- When your agent reviews the findings, it reads them through the model provider you already use. A deep audit sends project files to that provider too.
+- Reports can contain excerpts from your sessions. They go to `.harness-audit/`, which git ignores automatically.
+- To report a problem with the skill, use its feedback export. It contains only check ids, counts and fixed codes.
+
+## Status
+
+This is an early release. What to expect:
+
+- The self-tests use synthetic projects and make no model calls.
+- The deep audit has completed a small live run with Claude. The OpenCode engine for deep audits has not been tested live yet, so pilot it first.
+- Text checks, such as contradictions and vague wording, produce false positives. That is why an agent reviews them before you see the result.
+- Savings estimates help you choose what to fix first. They are not promises.
+
+## Contributing
+
+The most useful report is a wrong or missed finding. [Open an issue](https://github.com/lomartins/mobile-harness-auditor/issues) with the check id and a minimal example, and leave out private code.
+
+To run the tests:
+
+```bash
+cd plugins/mobile-harness-auditor/skills/mobile-harness-auditor/scripts
+for t in selftest*.py; do python3 "$t"; done
+```
+
+## License
+
+[MIT](LICENSE). This is an independent project, not affiliated with Anthropic, Google, JetBrains or Apple.
