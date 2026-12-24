@@ -22,7 +22,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import (VERSION, all_rules, clip, error_key, finding, findings_markdown, jaccard, load_sessions, out_dir, read_json,  # noqa: E402
+from collect_history import SYNTHETIC  # noqa: E402
+from hx_common import (VERSION, all_rules, clip, error_key, finding, findings_markdown, jaccard, keep, load_sessions, out_dir, read_json,  # noqa: E402
                        redact, session_digest, shingles, sort_findings, tokens, write_json, write_text)
 
 CONFLICT_RE = re.compile(
@@ -224,8 +225,8 @@ def audit_session(s: dict, rules: list[dict], findings: list, rule_hits: Counter
             break
     score = loop_turns + 2 * sum(1 for n in fail_counts.values() if n >= 2) + repeated_reasoning
     replies = [t for t in turns if t["role"] == "assistant"]
-    if replies and not any(t.get("stop_reason") for t in replies):
-        truncations = None  # this source does not say why replies ended
+    if not truncations and any(not t.get("stop_reason") and t.get("model") != SYNTHETIC for t in replies):
+        truncations = None  # nothing says why a reply ended: unknown, not zero
     return {"session_id": sid, "model": model, "source": s.get("source"), "inputs": digest, "loop_score": score, "truncations": truncations,
             "errors": errors, "user_corrections": corrections, "assistant_turns": s.get("assistant_turns", 0),
             # Scores are comparable only when this version both collected and scored the session.
@@ -256,6 +257,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     repo = Path(a.repo).resolve()
     od = out_dir(repo, a.out)
+    keep(a.sessions, a.rules)
     sessions = load_sessions(Path(a.sessions)) if a.sessions else load_sessions(od / "sessions.jsonl", repo)
     rules = read_json(Path(a.rules), []) if a.rules else all_rules(repo)  # never a rules.json left in the folder: it may be old, or another repo's
 

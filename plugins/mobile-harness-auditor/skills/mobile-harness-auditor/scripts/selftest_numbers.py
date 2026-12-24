@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the numbers: tokens, costs, scores and savings. Missing data must never look like zero or like a saving.
+"""Tests of the numbers: tokens, costs and scores. Missing data must never look like zero.
 Synthetic history only, no model or network calls.
 
 Usage: selftest_numbers.py [NAME ...]
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -51,7 +52,7 @@ def half(b: Box, change, n: int = 6) -> dict:
 def f04_incomplete_replies(b: Box):
     setup(b, labels=12)
     c = half(b, lambda s, x, y, new=True: [x, y])
-    b.check("control: complete data gives a comparison", c["delta"]["cost_per_success"]["rel"] == 0 and c["delta"]["output_tokens_mean"]["rel"] == 0 and c["baseline"]["cost_per_success"] == 2, c["delta"])
+    b.check("control: complete data gives both values", all((c[k]["cost_per_success"], c[k]["output_tokens_mean"]) == (2, 20_000) for k in ("baseline", "candidate")), c)
     cases = {
         "a reply without usage": (lambda s, x, y, new=True: [x, cut(y, usage=None) if new else y], True),
         "a reply without input tokens": (lambda s, x, y, new=True: [x, cut(y, usage={"output_tokens": 5}) if new else y], False),
@@ -65,9 +66,96 @@ def f04_incomplete_replies(b: Box):
     for name, (change, tokens) in cases.items():
         c = half(b, change)
         shown = {"cost_per_success", "cost_per_session", "cost_total"} | ({"output_tokens_mean"} if tokens else set())
-        b.check(f"{name}: no change shown, with the coverage", not shown & set(c["delta"]) and c["candidate"]["cost_coverage"] == "0/6" and c["candidate"]["cost_total"] is None and any("0/6" in w for w in c["warnings"]),
-                (sorted(c["delta"]), c["candidate"]))
-    b.check("the report says unavailable", "cost_per_success: 2 → unavailable (no change shown)" in b.report(), [x for x in b.report().splitlines() if "cost_per" in x])
+        b.check(f"{name}: no value shown, with the coverage", all(c["candidate"][k] is None and c["baseline"][k] is not None for k in shown) and c["candidate"]["cost_coverage"] == "0/6" and any("0/6" in w for w in c["warnings"]),
+                c["candidate"])
+    b.check("the report says unavailable", "| cost_per_success | 2 (6/6 labeled, 6/6 of them with complete cost) | unavailable (6/6 labeled, 0/6 of them with complete cost) |" in b.report(), [x for x in b.report().splitlines() if "cost_per" in x])
+
+
+def f04_cache_counts(b: Box):
+    """Cached tokens are paid. A reply that does not say how many it used has an unknown cost, not a lower one."""
+    od = setup(b, labels=12, prices={"models": {"sonnet": {"input": 0, "output": 100, "cache_read": 100, "cache_write": 100}}})
+    full = {"input_tokens": 1, "output_tokens": 10_000, "cache_read_input_tokens": 10_000, "cache_creation_input_tokens": 0}
+    without = lambda k: {x: v for x, v in full.items() if x != k}  # noqa: E731
+    for name, usage, cost in (("control", full, 4), ("a real zero", {**full, "cache_read_input_tokens": 0}, 3), ("no cache reads", without("cache_read_input_tokens"), None), ("empty cache reads", {**full, "cache_read_input_tokens": None}, None),
+                              ("no cache writes", without("cache_creation_input_tokens"), None)):
+        c = half(b, lambda s, x, y, new=True: [cut(x, usage=full), cut(y, usage=usage if new else full)])
+        b.check(f"{name}: cost {cost}", (c["baseline"]["cost_per_session"], c["candidate"]["cost_per_session"]) == (4, cost), c["candidate"])
+        b.check(f"{name}: cache rate {'known' if cost else 'unknown'}", (c["candidate"]["cache_hit_mean"] is None) == (cost is None), c["candidate"])
+    b.write({"pricing.json": {"models": {"sonnet": {"input": 0, "output": 100}}}}, od)
+    c = half(b, lambda s, x, y, new=True: [x, y])
+    b.check("a model without cache prices needs no cache counts", c["candidate"]["cost_per_session"] == 2, c["candidate"])
+
+
+def f04_late_subagents(b: Box):
+    """Claude's recorded total covers a subagent only when it was written after the subagent's last reply."""
+    od = setup(b, prices={})
+
+    def task(cost_at, kid_at=20, back=11, **kid):
+        b.session("s", [reply("s", "m", b.repo, 0, tools=[("t", "Agent", {"prompt": "x"})], out=100), result("s", "t", b.repo, "ok", back), {**total("s", 2.0), **({"timestamp": ts(1, cost_at)} if cost_at else {})}])
+        rec = {**reply("s", "k", b.repo, kid_at, text="Sub", out=100), **kid}
+        b.write({"-shop/s/subagents/agent-1.jsonl": json.dumps({k: v for k, v in rec.items() if v is not None}) + "\n"}, b.hist)
+        return compared(b)["candidate"]
+    b.check("a total from after it counts, once", (lambda c: (c["cost_total"], c["output_tokens_mean"]))(task(30)) == (2, 200))
+    b.check("one from before it does not", task(12)["cost_total"] is None)
+    b.check("without its own time, the records before it decide", task(None, back=25)["cost_total"] == 2 and task(None)["cost_total"] is None)
+    b.check("a subagent reply without a time is not proof", task(30, timestamp=None)["cost_total"] is None)
+    b.write({"pricing.json": {"models": {"sonnet": {"input": 0, "output": 10_000}}}}, od)
+    b.check("prices for the whole task help", task(12)["cost_total"] == 2)
+    b.write({"labels.csv": "session_id,success,cost_usd\ns,1,9\n"}, od)
+    b.check("and so does a bill", task(12)["cost_total"] == 9)
+    b.write({"labels.csv": "session_id,success,cost_usd\n", "pricing.json": {}}, od)
+    b.check("nobody knows when a subagent that was left out ended", task(30, cwd=str(b.tmp / "elsewhere"))["cost_total"] is None)
+
+
+def f05_reused_ids(b: Box):
+    """A gateway that gives every reply the same id: a message in between starts a new reply."""
+    setup(b)
+
+    def two(between, stop="end_turn", mid="chatcmpl-0", **k):
+        x, y = (cut(reply("s", mid, b.repo, sec, text=f"Answer {sec}", out=100, **k), stop_reason=stop) for sec in (0, 9))
+        b.session("s", [x, *between, y])
+        s = collected(b)["s"]
+        return s["usage"]["output"], s["assistant_turns"]
+    ask = {"type": "user", "sessionId": "s", "cwd": str(b.repo), "timestamp": ts(1, 5), "uuid": "q", "message": {"content": "And now?"}}
+    tool = result("s", "t", b.repo, "ok", 5)
+    b.check("pieces of one reply are one reply", two([]) == (100, 1))
+    b.check("a question in between", two([ask]) == (200, 2) == two([ask], stop=None), two([ask]))
+    b.check("a tool result after a finished reply", two([tool], stop="tool_use") == (200, 2))
+    b.check("a tool result, and nothing says that the reply had ended: unknown", two([tool], stop=None)[0] is None)
+    b.check("ids that are never reused stay one reply", two([tool, ask], stop=None, mid="msg_" + "a1B2" * 6) == (100, 1))
+    b.check("and so do replies with a request id", two([ask], requestId="r1") == (100, 1))
+
+
+def f08_partial_data(b: Box):
+    """Rates of one period: what nobody recorded is unknown, what was seen stays."""
+    setup(b)
+    run = lambda *stops, extra=(): (b.session("s", [cut(reply("s", f"m{i}", b.repo, i, text=f"Step {i}"), stop_reason=x) for i, x in enumerate(stops)] + list(extra)), compared(b)["candidate"])[1]  # noqa: E731
+    b.check("all endings known", run("end_turn", "end_turn")["truncation_rate"] == 0)
+    b.check("one ending unknown", run("end_turn", None)["truncation_rate"] is None)
+    b.check("a truncation that was seen counts", run("max_tokens", None)["truncation_rate"] == 1)
+    b.check("messages nobody bills have no ending", run("end_turn", extra=[cut(reply("s", "e", b.repo, 5, text="API Error"), model="<synthetic>")])["truncation_rate"] == 0)
+    b.check("the coverage is that of the value", "| truncation_rate | unavailable (0/0 sessions known) | unavailable (0/1 sessions known) |" in (run("end_turn", None), b.report())[1], b.report())
+    c = run("end_turn", extra=['{"type": "assistant", "mess'])
+    b.check("a damaged history hides loops, errors and turns", [c[k] for k in ("loop_sessions_rate", "truncation_rate", "user_correction_rate", "assistant_turns_mean")] == [None] * 4, c)
+
+
+def f09_no_claims(b: Box):
+    """0.1.1 shows two periods and their coverage. It does not say that something changed."""
+    od = setup(b, labels=7, usd=2)
+    c = half(b, lambda s, x, y, new=True: [x, y])
+    b.weekly()
+    text = {n: (b.rd / n).read_text(encoding="utf-8") for n in ("report.md", "metrics-compare.md", "metrics-compare.json", "gain-estimate.md", "gain-estimate.json")}
+    text["console"] = b.tool("metrics", "compare", "--repo", b.repo, "--out", b.rd, "--split", ts(5), "--labels", od / "labels.csv").stdout
+    for name, t in text.items():
+        if name == "report.md":
+            t = t[t.index("## Two periods"):t.index("## Cleanup plan")]
+        words = re.findall(r"(?i)\d%|→|\bdelta|\bci95|\bsav(?:ed?|ings?)\b|\b(?:better|worse|improve\w*|cheaper|gains?)\b(?!-)", t)
+        b.check(f"{name}: no change, arrow or judgment", not words, words)
+        if "gain" not in name:
+            b.check(f"{name}: says that this is no proof", "do not prove" in t)
+    b.check("labels are counted beside the values that need them", all("| 2 (1/6 labeled, 1/1 of them with complete cost) |" in text[n] and "| 1 (6/6 labeled) | 1 (1/6 labeled) |" in text[n] for n in ("report.md", "metrics-compare.md", "console")), text["metrics-compare.md"])
+    b.check("also in the data, with a warning", c["candidate"]["label_coverage"] == "1/6" and any("1/6" in w and "label" in w for w in c["warnings"]), c)
+    b.check("the estimate calls itself a prior", all("not a result" in text[n] for n in ("report.md", "gain-estimate.md", "gain-estimate.json")))
 
 
 def f04_recorded_totals(b: Box):
@@ -77,13 +165,13 @@ def f04_recorded_totals(b: Box):
     c = half(b, lambda s, x, y, new=True: [x, y, total(s, 0 if new else 2.0)])
     b.check("a recorded zero for real tokens is unknown", c["candidate"]["cost_coverage"] == "0/6", c["candidate"])
     c = half(b, lambda s, x, y, new=True: [x, y, total(s, 2.0), {**cut(y, model="<synthetic>", id=f"{s}e", usage={"input_tokens": 0, "output_tokens": 0}), "uuid": f"{s}e"}])
-    b.check("a message nobody bills changes nothing", c["candidate"]["cost_coverage"] == "6/6" and c["delta"]["cost_per_session"]["rel"] == 0 and c["candidate"]["token_coverage"] == "6/6", c["candidate"])
+    b.check("a message nobody bills changes nothing", c["candidate"]["cost_coverage"] == "6/6" and c["candidate"]["cost_per_session"] == 2 and c["candidate"]["token_coverage"] == "6/6", c["candidate"])
 
 
 def f04_bill(b: Box):
     od = setup(b, labels=12, usd="2")
     c = half(b, lambda s, x, y, new=True: [x, cut(y, usage=None) if new else y])
-    b.check("a bill for the task is enough for the cost, but not for tokens", c["delta"]["cost_per_success"]["rel"] == 0 and "output_tokens_mean" not in c["delta"], c["delta"])
+    b.check("a bill for the task is enough for the cost, but not for tokens", c["candidate"]["cost_per_success"] == 2 and c["candidate"]["output_tokens_mean"] is None, c["candidate"])
     b.write({"labels.csv": "session_id,success,cost_usd\n" + "".join(f"s{i},{'maybe' if i == 7 else 1},{'$5' if i == 6 else 2}\n" for i in range(12))}, od)
     c = compared(b)
     text = (od / "labels.csv").read_text()
@@ -212,9 +300,9 @@ def f06_observed_spend(b: Box):
     b.check("a part of the spend is not shown as the spend", g["weekly_spend_observed"] is None and "Observed spend: unknown" in text and "1/2" in text, text[:300])
     b.commit({"AGENTS.md": "- Always double-check your work.\n"})
     g, text = gain()
-    b.check("no estimate without the costs it needs", not g["groups"] and g["total_weekly_usd"] is None and "Not estimated: Verification rituals" in text and "No estimate" in b.report(), text)
+    b.check("no estimate without the costs it needs", not g["groups"] and "Not estimated: Verification rituals" in text, text)
     b.write({"labels.csv": "session_id,success,cost_usd\ns0,1,5\ns1,1,5\n"}, od)
-    b.check("with them there is one", gain()[0]["total_weekly_usd"][1] > 0)
+    b.check("with them there is one", gain()[0]["groups"][0]["weekly_usd_high"] > 0)
 
 
 def f07_scores_match_data(b: Box):
@@ -247,7 +335,7 @@ def f08_one_side(b: Box):
     b.session("s0", [reply("s0", "m", b.repo, text="Done", out=10)])
     b.weekly()
     text = b.report()
-    b.check("a value known on one side is shown, without a change", "cost_per_success: unavailable → 2 (no change shown)" in text and "success_rate: unavailable → 1 (no change shown)" in text, [x for x in text.splitlines() if "→" in x])
+    b.check("a value known on one side is shown", "| cost_per_success | unavailable (0/0 labeled, 0/0 of them with complete cost) | 2 (1/1 labeled" in text and "| success_rate | unavailable (0/0 labeled) | 1 (1/1 labeled) |" in text, text)
 
 
 def f09_large_own_files(b: Box):
@@ -303,6 +391,17 @@ def f13_every_finding_has_a_fix(b: Box):
     b.weekly()
     ids = {f["id"] for f in b.ids()}
     b.check("each with a fix", {"O01", "U10"} <= ids and all(f["fix"] for f in b.ids()), [f["id"] for f in b.ids() if not f["fix"]])
+
+
+def n_verdicts(b: Box):
+    b.write({"static-findings.json": {"findings": []}}, b.tmp / "d")
+    rows = "check_id,verdict,reason\nN11,correct,useful_fix\n"
+    for name, data in (("a byte order mark", b"\xef\xbb\xbf" + rows.encode()), ("an odd byte", rows.encode() + b"caf\xe9,x,y\n")):
+        (b.tmp / "v.csv").write_bytes(data)
+        r = b.tool("feedback_export", "--dir", b.tmp / "d", "--verdicts", b.tmp / "v.csv")
+        b.check(f"verdicts survive {name}", r.returncode == 0 and len(json.loads(r.stdout)["reviews"]) == 1, (r.stdout, r.stderr[-200:]))
+    r = b.tool("feedback_export", "--dir", b.tmp / "d", "--verdicts", b.tmp / "gone.csv")
+    b.check("a missing verdicts file is an error", r.returncode and "--verdicts" in r.stderr and "Traceback" not in r.stderr, r.stderr[-200:])
 
 
 def n_hidden_failures(b: Box):

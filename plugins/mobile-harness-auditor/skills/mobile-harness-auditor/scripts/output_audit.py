@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hx_common import (clip, command_family, finding, findings_markdown, load_config, load_sessions, md as inert, noise_ratio,  # noqa: E402
-                       out_dir, redact, sort_findings, write_json, write_text)
+                       keep, out_dir, redact, sort_findings, write_json, write_text)
 
 SHELL_TOOLS = {"Bash", "bash", "shell", "terminal", "run_shell_command", "exec"}
 BUILD_RE = re.compile(r"(gradlew?\b|xcodebuild|fastlane|tuist|bazel|swift build|\bpod install|assemble|bundle\w*|linkDebug|linkRelease|XCFramework)", re.I)
@@ -61,6 +61,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     repo = Path(a.repo).resolve()
     od = out_dir(repo, a.out)
+    keep(a.sessions)
     cfg = load_config(repo)
     th = cfg["thresholds"]
     clis = set(cfg.get("cli_names") or []) | set(a.cli)

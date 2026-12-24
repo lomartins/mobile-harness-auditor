@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Estimate the gain of fixing audit findings before you change anything.
+"""Rough prior for choosing which audit findings to fix first. Nothing in it is a result.
 
 Usage:
   estimate_gain.py --repo . [--pricing .harness-audit/pricing.json] [--labels .harness-audit/labels.csv]
@@ -9,8 +9,8 @@ output dir. Produces <out>/gain-estimate.json and .md with a low/high weekly USD
 group and the method behind each number. Costs follow the same rules as in metrics.py: bills in labels.csv come
 first, and a group whose costs are not all known gets no estimate.
 
-These are estimates for prioritizing, not results. Measure the real effect with
-`metrics.py tag` before the change and `metrics.py compare` after it.
+The ranges come from general assumptions and from benchmarks of other projects, applied to the spend of this one.
+Nobody measured here what a fix changes.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hx_common import known, load_profiles, load_sessions, out_dir, parse_date, read_json, write_json, write_text  # noqa: E402
+from hx_common import keep, known, load_profiles, load_sessions, out_dir, parse_date, read_json, write_json, write_text  # noqa: E402
 from metrics import fresh_score, load_labels, load_pricing, load_scores, price_for, roll_up  # noqa: E402
 
 
@@ -35,6 +35,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     repo = Path(a.repo).resolve()
     od = out_dir(repo, a.out)
+    keep(a.pricing, a.labels)
     pricing = load_pricing(a.pricing or str(od / "pricing.json"))
     priors = load_profiles()["priors"]
 
@@ -78,17 +79,17 @@ def main(argv=None) -> int:
         groups.append({"group": name, "weekly_usd_low": round(low, 2), "weekly_usd_high": round(high, 2),
                        "method": method, "finding_ids": sorted(set(ids)), "confidence": confidence})
 
-    # 1. Always-loaded instruction tokens (exact arithmetic, given pricing).
+    # 1. Always-loaded instruction tokens.
     big = [f for f in sf if f["id"] == "U01" and f["data"].get("tokens")]
     name = "Trim always-loaded instruction files"
     if big and cache_read_price is None:
         missing.append(f"{name}: needs a cache_read price for every model used")
     elif big:
-        saved = sum(max(0, f["data"]["tokens"] - a.target_root_tokens) for f in big)
-        v = saved * turns_week * cache_read_price
+        extra = sum(max(0, f["data"]["tokens"] - a.target_root_tokens) for f in big)
+        v = extra * turns_week * cache_read_price
         add(name, v * 0.8, v * 1.2,
-            f"{saved} tokens x {turns_week:.0f} assistant turns/week x cache-read price; ignores cache writes on cold starts (adds a little).",
-            ["U01"], "high")
+            f"{extra} tokens above the target x {turns_week:.0f} assistant turns/week x cache-read price; ignores cache writes on cold starts (adds a little).",
+            ["U01"], "medium")
 
     # 2. Prompt anti-patterns: priors from Anthropic (Claude only) applied to Claude spend share.
     def is_claude(s) -> bool:
@@ -101,7 +102,7 @@ def main(argv=None) -> int:
                 missing.append(f"{label}: needs the cost of every session")
                 continue
             p = priors[key]
-            # The prior is the extra cost the pattern adds: removing it saves p/(1+p) of affected spend.
+            # The prior is the extra cost the pattern adds: p/(1+p) of the affected spend.
             share = p / (1 + p)
             add(label, claude_spend * share * 0.25, claude_spend * share + other_spend * share * 0.25,
                 f"Anthropic prior +{p:.0%} cost (Claude Opus 5.5, toy benchmark). Low = 25% of prior on Claude spend; high = full prior on Claude + 25% on other models.",
@@ -114,7 +115,7 @@ def main(argv=None) -> int:
         if v is None:
             missing.append(f"{name}: needs the cost of every looping session")
         else:
-            add(name, v * 0.3, v, "Per looping session: cost x (loop turns / turns), capped at 60%. Low assumes fixes remove 30% of it.",
+            add(name, v * 0.3, v, "Per looping session: cost x (loop turns / turns), capped at 60%. Low: 30% of it.",
                 [f["id"] for f in rf if f["id"] in ("R01", "R02", "R03", "R05")], "medium")
 
     # 4. Truncated turns: work thrown away.
@@ -138,18 +139,17 @@ def main(argv=None) -> int:
 
     # Quality-side findings without a dollar estimate.
     quality = sorted({f["id"] for f in sf + rf if f["id"] in ("O02", "R13", "R12", "M02", "M03", "U13", "R06", "R07", "C02", "S01")})
-    total = [round(sum(g[k] for g in groups), 2) for k in ("weekly_usd_low", "weekly_usd_high")] if groups else None
-    res = {"weeks_of_history": round(weeks, 2), "sessions_per_week": round(sessions_week, 1), "weekly_spend_observed": None if weekly_spend is None else round(weekly_spend, 2),
-           "cost_coverage": coverage, "pricing_loaded": bool(pricing), "groups": groups, "not_estimated": missing, "total_weekly_usd": total,
+    res = {"about": "A prior for choosing what to fix first, not a result. No fix was measured in this project.", "weeks_of_history": round(weeks, 2), "sessions_per_week": round(sessions_week, 1), "weekly_spend_observed": None if weekly_spend is None else round(weekly_spend, 2),
+           "cost_coverage": coverage, "pricing_loaded": bool(pricing), "groups": groups, "not_estimated": missing,
            "quality_findings_unpriced": quality,
-           "notes": ["Ranges overlap: do not add groups that act on the same spend as if they were independent (the total is an upper bound).",
+           "notes": ["The ranges overlap, because groups act on the same spend: do not add them up.",
                      "All findings count, also those hidden by suppressions.json.",
-                     "Quality findings (reasoning passthrough, wrong model, contradictions) usually matter more than token savings; they change success rate, which only labels or an eval set can measure."]}
+                     "Quality findings (reasoning passthrough, wrong model, contradictions) usually matter more than tokens; they decide whether a task succeeds."]}
     if not pricing:
         res["notes"].insert(0, "No pricing file: copy assets/pricing.example.json to .harness-audit/pricing.json and fill your gateway prices, or give bills as cost_usd in labels.csv.")
     write_json(od / "gain-estimate.json", res)
-    md = ["# Estimated gain (prioritization only)", "", ("Observed spend: unknown" if weekly_spend is None else f"Observed spend: ${res['weekly_spend_observed']}/week") + f" over {res['weeks_of_history']} weeks, {res['sessions_per_week']} sessions/week. Costs are known for {coverage} sessions.", "",
-          "| Group | USD/week (low–high) | Confidence | Method |", "|---|---|---|---|"]
+    md = ["# What to fix first", "", res["about"], "", ("Observed spend: unknown" if weekly_spend is None else f"Observed spend: ${res['weekly_spend_observed']}/week") + f" over {res['weeks_of_history']} weeks, {res['sessions_per_week']} sessions/week. Costs are known for {coverage} sessions.", "",
+          "| Group | Prior, USD/week (low–high) | Confidence | Assumption |", "|---|---|---|---|"]
     for g in sorted(groups, key=lambda g: -g["weekly_usd_high"]):
         md.append(f"| {g['group']} | {g['weekly_usd_low']}–{g['weekly_usd_high']} | {g['confidence']} | {g['method']} |")
     md += [f"- Not estimated: {m}" for m in missing]
