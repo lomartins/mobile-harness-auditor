@@ -1284,6 +1284,12 @@ def s_stop_reasons(b: Box):
     units(b)
     b.deep("run", "--jobs", 1, "--max-usd", 1, "--session-usd", 0.4, fake={"usd": "all"})
     b.check("money", "Stopped by: cost cap" in coverage(b), coverage(b))
+    shutil.rmtree(b.dd)
+    b.deep("run", "--jobs", 1, "--max-units", 1, "--max-hours", 0.0003, fake={"sleep": 5})
+    b.check("time, also in a pilot", "Stopped by: time cap" in coverage(b), coverage(b))
+    shutil.rmtree(b.dd)
+    b.deep("run", "--jobs", 1, "--max-units", 3)
+    b.check("pilot", "Stopped by: pilot limit" in coverage(b), coverage(b))
     b.deep("run", "--jobs", 1, fake={"die": 1})
     b.check("a failing engine", "three sessions failed in a row" in coverage(b), coverage(b))
     b.write({"STOP": ""}, b.dd)
@@ -1386,10 +1392,13 @@ def v_children(b: Box):
 
 def v_interrupted_copy(b: Box):
     b.commit({"AGENTS.md": RULES, **{f"src/F{i}.kt": "class A\n" * 50 for i in range(3000)}})
-    p = subprocess.Popen([sys.executable, str(HERE / "deep_audit.py"), "plan", "--repo", str(b.repo)], env=b.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    seen = wait_for((b.dd / "snapshot").exists)
-    p.send_signal(signal.SIGTERM)
-    b.check("SIGTERM during the copy leaves no lock", p.wait(timeout=30) and seen and not (b.dd / "LOCK").exists(), (p.returncode, seen))
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        shutil.rmtree(b.dd, ignore_errors=True)
+        p = subprocess.Popen([sys.executable, str(HERE / "deep_audit.py"), "plan", "--repo", str(b.repo)], env=b.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        seen = wait_for((b.dd / "snapshot").exists)
+        p.send_signal(sig)
+        err = p.communicate(timeout=30)[1]
+        b.check(f"{sig.name} during the copy leaves no lock and no traceback", p.returncode and seen and not (b.dd / "LOCK").exists() and "Traceback" not in err, (p.returncode, seen, err[-200:]))
 
 
 def v_data_rule(b: Box):

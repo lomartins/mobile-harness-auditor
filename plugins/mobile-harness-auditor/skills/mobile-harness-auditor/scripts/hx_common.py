@@ -324,7 +324,7 @@ def only_one(folder: Path, what: str):
     crash or SIGKILL; then the message says what to do."""
     lock, ours, before = folder / "LOCK", False, {}
     if threading.current_thread() is threading.main_thread():  # without a handler these would end us before the cleanup
-        before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) == signal.SIG_DFL}
+        before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) in (signal.SIG_DFL, signal.default_int_handler)}
         for s in before:
             signal.signal(s, lambda *_: sys.exit("interrupted"))
     try:

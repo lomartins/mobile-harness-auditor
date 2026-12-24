@@ -780,7 +780,7 @@ def audit(r: Runner, state: dict, save) -> None:
         if pilot or not unfinished or now == before or r.stop_reason():
             break
         before = now
-    state["stopped"] = (r.denied or ("pilot limit" if pilot else None) or r.stop_reason() or "some sessions gave no valid answer") if unfinished else None
+    state["stopped"] = (r.denied or r.stop_reason() or ("pilot limit" if pilot else None) or "some sessions gave no valid answer") if unfinished else None
 
 
 def open_findings(state: dict) -> list[dict]:
